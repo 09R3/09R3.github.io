@@ -4578,3 +4578,20 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .sum-set-in input[type=number] { width: 80px; }
 .sum-unit { width: 2.4em; }
 .sum-set-in input[type=time] { width: 120px; }
+
+/* ── Canal reading edit (History → ✎) ─────────────────────────────────── */
+.hist-actions { white-space: nowrap; }
+.hist-edit-btn {
+  background: none; border: none; cursor: pointer; color: var(--accent);
+  font-size: 1.05rem; padding: 2px 6px; min-width: 32px; min-height: 32px; line-height: 1;
+}
+.hist-adj-tag { font-size: 0.68rem; font-weight: 700; font-style: normal; color: var(--accent); }
+.hist-has-adj td { border-bottom: none !important; }
+.hist-adj-row td { padding-top: 0 !important; }
+.hist-adj { position: sticky; left: 0; max-width: min(440px, calc(100vw - 72px)); font-style: normal; }
+.hist-adj summary { cursor: pointer; font-size: 0.74rem; color: var(--accent); }
+.hist-adj-note { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.74rem; color: var(--text-dim); margin-top: 4px; }
+.ce-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ce-hint { font-size: 0.74rem; color: var(--text-dim); margin-top: 4px; }
+.ce-stamp { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 4px; }
+.req-star { color: var(--red-light); }

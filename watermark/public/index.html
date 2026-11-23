@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.56</div>
+      <div class="login-version">v 3.57</div>
     </div>
   </div>
 </div>
@@ -2283,7 +2283,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.56</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.57</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>
@@ -3352,11 +3352,66 @@
         <label for="canal-adjust-input">Corrected Reading (AF)</label>
         <input type="number" step="any" inputmode="decimal" id="canal-adjust-input" class="ctrl-input">
       </div>
+      <div class="form-group">
+        <label for="canal-adjust-reason">Reason for change <span class="req-star">*</span></label>
+        <textarea id="canal-adjust-reason" class="ctrl-textarea" rows="2" placeholder="Brief reason (required)"></textarea>
+      </div>
       <div id="canal-adjust-error" class="error-msg hidden"></div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" id="canal-adjust-clear">Use Original</button>
       <button class="btn btn-save" id="canal-adjust-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Canal reading edit (History → ✎). Water planners / supervisors / admins any
+     reading; others their own within 24 h. Totalizer edits go to adjusted_af. -->
+<div id="canal-edit-modal" class="modal-overlay hidden">
+  <div class="modal-card" style="max-width:460px;width:calc(100vw - 32px)">
+    <div class="modal-header">
+      <h2>Edit Reading</h2>
+      <button class="modal-close" id="canal-edit-close">&times;</button>
+    </div>
+    <div class="modal-body" id="canal-edit-body">
+      <div class="canal-adjust-meta" id="canal-edit-meta"></div>
+      <div class="ce-grid">
+        <div class="form-group"><label for="ce-date">Date</label>
+          <input type="date" id="ce-date" class="ctrl-input ctrl-input-sm"></div>
+        <div class="form-group"><label for="ce-time">Time</label>
+          <input type="time" id="ce-time" class="ctrl-input ctrl-input-sm"></div>
+      </div>
+      <div class="form-group ce-f" data-f="flow"><label for="ce-flow">Flow (cfs)</label>
+        <input type="number" id="ce-flow" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="totalizer"><label for="ce-totalizer">Totalizer (AF)</label>
+        <input type="number" id="ce-totalizer" class="ctrl-input" step="any" inputmode="decimal">
+        <div class="ce-hint" id="ce-totalizer-hint"></div></div>
+      <div class="form-group ce-f" data-f="gate"><label for="ce-gate">Gate Setting</label>
+        <input type="text" id="ce-gate" class="ctrl-input" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="head"><label for="ce-head" id="ce-head-label">Head (ft)</label>
+        <input type="number" id="ce-head" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="derived"><label for="ce-derived">Derived Flow (cfs)</label>
+        <input type="number" id="ce-derived" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group"><label for="ce-notes">Notes</label>
+        <textarea id="ce-notes" class="ctrl-textarea" rows="2"></textarea></div>
+      <div class="ce-stamp">
+        <div class="form-group"><label for="ce-adj-by">Adjusted By</label>
+          <input type="text" id="ce-adj-by" class="ctrl-input" readonly tabindex="-1"></div>
+        <div class="ce-grid">
+          <div class="form-group"><label for="ce-adj-date">Adjusted Date</label>
+            <input type="date" id="ce-adj-date" class="ctrl-input ctrl-input-sm" readonly tabindex="-1"></div>
+          <div class="form-group"><label for="ce-adj-time">Adjusted Time</label>
+            <input type="time" id="ce-adj-time" class="ctrl-input ctrl-input-sm" readonly tabindex="-1"></div>
+        </div>
+      </div>
+      <div class="form-group"><label for="ce-adj-note">Adjustment Note <span class="req-star">*</span></label>
+        <textarea id="ce-adj-note" class="ctrl-textarea" rows="4"></textarea>
+        <div class="ce-hint">The previous reading is filled in — add a brief reason after "Reason:".</div></div>
+      <div id="canal-edit-error" class="error-msg hidden"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="canal-edit-cancel">Cancel</button>
+      <button class="btn btn-save" id="canal-edit-save">Save</button>
     </div>
   </div>
 </div>

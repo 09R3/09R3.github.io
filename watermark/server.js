@@ -572,6 +572,14 @@ pool.query(`ALTER TABLE canal_structures ADD COLUMN IF NOT EXISTS sort_order INT
 // totalizer can be fixed without rewriting what the operator recorded.
 pool.query(`ALTER TABLE readings_canal ADD COLUMN IF NOT EXISTS adjusted_af NUMERIC`)
   .catch(err => console.error('Migration error (canal adjusted_af):', err.message));
+// Who last edited a canal reading and when (set by the server, never the
+// request), and adjusted_note: every edit's previous values and reason, appended.
+pool.query(`ALTER TABLE readings_canal
+  ADD COLUMN IF NOT EXISTS adjusted_by   TEXT,
+  ADD COLUMN IF NOT EXISTS adjusted_date DATE,
+  ADD COLUMN IF NOT EXISTS adjusted_time TIME,
+  ADD COLUMN IF NOT EXISTS adjusted_note TEXT`)
+  .catch(err => console.error('Migration error (canal adjusted_by/date/time/note):', err.message));
 
 pool.query(`ALTER TABLE maintenance_vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'`)
   .catch(err => console.error('Migration error (mv_status):', err.message));
@@ -2962,10 +2970,15 @@ app.get('/api/history', requireAuth, async (req, res) => {
          ORDER BY reading_date DESC, reading_time DESC LIMIT $2`, [id, LIMIT]));
     } else if (type === 'canal') {
       ({ rows } = await pool.query(
-        `SELECT reading_id AS id, reading_date, reading_time, instantaneous_flow_cfs AS flow,
-                totalizer_reading_af AS totalizer, gate_setting, entered_by, notes
-         FROM readings_canal WHERE structure_id = $1
-         ORDER BY reading_date DESC, reading_time DESC LIMIT $2`, [id, LIMIT]));
+        `SELECT r.reading_id AS id, r.reading_date, r.reading_time, r.instantaneous_flow_cfs AS flow,
+                COALESCE(r.adjusted_af, r.totalizer_reading_af) AS totalizer, r.totalizer_reading_af, r.adjusted_af,
+                r.gate_setting, r.entered_by, r.notes,
+                COALESCE(u.full_name, r.adjusted_by) AS adjusted_by_name, r.adjusted_by,
+                to_char(r.adjusted_date, 'YYYY-MM-DD') AS adjusted_date, to_char(r.adjusted_time, 'HH24:MI') AS adjusted_time,
+                r.adjusted_note
+         FROM readings_canal r LEFT JOIN users u ON u.username = r.adjusted_by
+         WHERE r.structure_id = $1
+         ORDER BY r.reading_date DESC, r.reading_time DESC LIMIT $2`, [id, LIMIT]));
     } else if (type === 'vehicle') {
       ({ rows } = await pool.query(
         `SELECT reading_id AS id, reading_date, reading_time, odometer_miles, engine_hours, entered_by, notes
@@ -6059,9 +6072,119 @@ app.get('/api/reports/canal/monthly', requireAuth, requireRole(...SUPERVISOR_ROL
   } catch (err) { handleErr(res, err); }
 });
 
+// ── Editing a canal reading (History → ✎) ────────────────────────────────────
+// Water planners, supervisors and admins can edit any reading at any time; other
+// roles only their own, within 24 hours of the reading's date/time (the same
+// window as deleting). The operator's totalizer_reading_af is never changed — a
+// new totalizer goes in adjusted_af, which every report already uses in its
+// place. Each edit stamps adjusted_by/date/time (server clock and session, not
+// the request) and appends the previous values plus the reason to adjusted_note.
+const CANAL_EDIT_SELECT = `
+  SELECT r.reading_id, r.structure_id, cs.structure_name, cs.structure_type,
+         to_char(r.reading_date, 'YYYY-MM-DD') AS reading_date, to_char(r.reading_time, 'HH24:MI') AS reading_time,
+         r.entered_by, COALESCE(eu.full_name, r.entered_by) AS entered_by_name,
+         r.instantaneous_flow_cfs, r.totalizer_reading_af, r.adjusted_af, r.gate_setting,
+         r.head_reading_ft, r.derived_flow_cfs, r.notes,
+         r.adjusted_by, to_char(r.adjusted_date, 'YYYY-MM-DD') AS adjusted_date,
+         to_char(r.adjusted_time, 'HH24:MI') AS adjusted_time, r.adjusted_note,
+         (r.reading_date + COALESCE(r.reading_time, TIME '00:00')) >= LOCALTIMESTAMP - INTERVAL '24 hours' AS recent
+  FROM readings_canal r
+  JOIN canal_structures cs ON cs.structure_id = r.structure_id
+  LEFT JOIN users eu ON eu.username = r.entered_by
+  WHERE r.reading_id = $1`;
+
+function canCanalEdit(user, row) {
+  if (SUPERVISOR_ROLES.includes(user.role)) return true;
+  return row.entered_by === user.username && row.recent === true;
+}
+
+// "Previous: 11/19/2026 08:00 by Sam Supervisor · Flow 20 cfs · Totalizer 1,000 AF …"
+function canalPrevText(r) {
+  const n = v => (v == null || v === '' ? null : Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 }));
+  const [y, m, d] = r.reading_date.split('-');
+  const parts = [`Previous: ${m}/${d}/${y}${r.reading_time ? ' ' + r.reading_time : ''} by ${r.entered_by_name || r.entered_by || '?'}`];
+  if (r.instantaneous_flow_cfs != null) parts.push(`Flow ${n(r.instantaneous_flow_cfs)} cfs`);
+  if (r.adjusted_af != null) parts.push(`Totalizer ${n(r.adjusted_af)} AF (adjusted; entered ${n(r.totalizer_reading_af) ?? 'blank'})`);
+  else if (r.totalizer_reading_af != null) parts.push(`Totalizer ${n(r.totalizer_reading_af)} AF`);
+  if (r.gate_setting != null && r.gate_setting !== '') parts.push(`Gate ${r.gate_setting}`);
+  if (r.head_reading_ft != null) parts.push(`Head ${n(r.head_reading_ft)} ft`);
+  if (r.derived_flow_cfs != null) parts.push(`Derived flow ${n(r.derived_flow_cfs)} cfs`);
+  if (r.notes && r.notes.trim()) parts.push(`Notes "${r.notes.trim()}"`);
+  return parts.join(' · ') + '\nReason: ';
+}
+
+app.get('/api/canal-readings/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
+  try {
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    if (!canCanalEdit(req.user, r)) return res.status(403).json({ error: 'You can only edit your own readings within 24 hours' });
+    const { rows: [now] } = await pool.query(
+      `SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS date, to_char(LOCALTIME, 'HH24:MI') AS time`);
+    res.json({ ...r, prefill: canalPrevText(r),
+               adjuster: { by: req.user.username, name: req.user.full_name || req.user.username, ...now } });
+  } catch (err) { handleErr(res, err); }
+});
+
+app.put('/api/canal-readings/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
+  const b = req.body || {};
+  const num = (v, label) => {
+    if (v == null || String(v).trim() === '') return null;
+    const x = Number(v);
+    if (!Number.isFinite(x)) throw new Error(`${label} must be a number`);
+    return x;
+  };
+  let vals;
+  try {
+    vals = {
+      flow: num(b.instantaneous_flow_cfs, 'Flow'), tot: num(b.totalizer, 'Totalizer'),
+      head: num(b.head_reading_ft, 'Head'), derived: num(b.derived_flow_cfs, 'Derived flow'),
+    };
+  } catch (e) { return res.status(400).json({ error: e.message }); }
+  if (!isValidIsoDate(String(b.reading_date || ''))) return res.status(400).json({ error: 'Date is required' });
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(b.reading_time || ''))) return res.status(400).json({ error: 'Time is required' });
+  const gate  = b.gate_setting == null || String(b.gate_setting).trim() === '' ? null : String(b.gate_setting).trim().slice(0, 50);
+  const notes = b.notes == null || String(b.notes).trim() === '' ? null : String(b.notes).trim();
+  const note  = String(b.adjusted_note || '').trim();
+  try {
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    if (!canCanalEdit(req.user, r)) return res.status(403).json({ error: 'You can only edit your own readings within 24 hours' });
+    // The reason is required: the note can't be left as just the prefilled
+    // previous values.
+    const pre = canalPrevText(r).trim();
+    const extra = (note.startsWith(pre) ? note.slice(pre.length) : note).replace(/^\s*reason:\s*/i, '').trim();
+    if (!note || !extra) return res.status(400).json({ error: 'Add a brief reason for the change' });
+    // A totalizer equal to what the operator entered needs no correction
+    const eq = (a, c) => (a == null && c == null) || (a != null && c != null && Number(a) === Number(c));
+    const adjusted = eq(vals.tot, r.totalizer_reading_af) ? null : vals.tot;
+    const same = r.reading_date === b.reading_date && r.reading_time === b.reading_time
+      && eq(vals.flow, r.instantaneous_flow_cfs) && eq(adjusted, r.adjusted_af)
+      && (gate ?? '') === (r.gate_setting ?? '') && eq(vals.head, r.head_reading_ft)
+      && eq(vals.derived, r.derived_flow_cfs) && (notes ?? '') === (r.notes ?? '').trim();
+    if (same) return res.status(400).json({ error: 'Nothing was changed' });
+    const { rows: [now] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD HH24:MI') AS stamp`);
+    const entry = `[${now.stamp} ${req.user.full_name || req.user.username}] ${note}`;
+    await pool.query(
+      `UPDATE readings_canal SET
+         reading_date = $2, reading_time = $3, instantaneous_flow_cfs = $4, adjusted_af = $5,
+         gate_setting = $6, head_reading_ft = $7, derived_flow_cfs = $8, notes = $9,
+         adjusted_by = $10, adjusted_date = CURRENT_DATE, adjusted_time = LOCALTIME(0),
+         adjusted_note = CASE WHEN COALESCE(adjusted_note, '') = '' THEN $11 ELSE adjusted_note || E'\n\n' || $11 END
+       WHERE reading_id = $1`,
+      [id, b.reading_date, b.reading_time, vals.flow, adjusted, gate, vals.head, vals.derived, notes,
+       req.user.username, entry]);
+    res.json({ ok: true, reading_id: id });
+  } catch (err) { handleErr(res, err); }
+});
+
 // Set or clear a supervisor's correction to a reading (readings_canal.adjusted_af).
 // The operator's totalizer_reading_af is never changed; the Monthly report uses
-// the correction in its place. Always targets an existing reading.
+// the correction in its place. Always targets an existing reading. Tracked like
+// a History edit: a reason is required, and who/when/what is stamped.
 app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
@@ -6071,10 +6194,21 @@ app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVIS
     value = Number(raw);
     if (!Number.isFinite(value)) return res.status(400).json({ error: 'Adjusted reading must be a number' });
   }
+  const reason = String(req.body?.note || '').trim();
+  if (!reason) return res.status(400).json({ error: 'Add a brief reason for the change' });
   try {
-    const { rowCount } = await pool.query(
-      'UPDATE readings_canal SET adjusted_af = $1 WHERE reading_id = $2', [value, id]);
-    if (!rowCount) return res.status(404).json({ error: 'Reading not found' });
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    const n = v => (v == null ? 'blank' : Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 }));
+    const { rows: [now] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD HH24:MI') AS stamp`);
+    const entry = `[${now.stamp} ${req.user.full_name || req.user.username}] ${canalPrevText(r).replace(/\nReason: $/, '')}`
+      + `\nTotalizer ${value == null ? `correction removed (back to entered ${n(r.totalizer_reading_af)} AF)` : `corrected to ${n(value)} AF`} on Canal Monthly.`
+      + `\nReason: ${reason}`;
+    await pool.query(
+      `UPDATE readings_canal SET adjusted_af = $1,
+         adjusted_by = $3, adjusted_date = CURRENT_DATE, adjusted_time = LOCALTIME(0),
+         adjusted_note = CASE WHEN COALESCE(adjusted_note, '') = '' THEN $4 ELSE adjusted_note || E'\n\n' || $4 END
+       WHERE reading_id = $2`, [value, id, req.user.username, entry]);
     res.json({ reading_id: id, adjusted_af: value });
   } catch (err) { handleErr(res, err); }
 });

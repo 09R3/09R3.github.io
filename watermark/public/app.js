@@ -1686,25 +1686,49 @@ async function openHistoryModal(type, id, label) {
       rowList.forEach(r => {
         const d = fmtDate(r.reading_date);
         const t = r.reading_time ? r.reading_time.slice(0, 5) : '';
-        const valCells = cols.map(c => `<td>${r[c.key] != null ? r[c.key] : '—'}</td>`).join('');
+        const valCells = cols.map(c => `<td>${r[c.key] != null ? r[c.key] : '—'}${
+          type === 'canal' && c.key === 'totalizer' && r.adjusted_af != null ? ' <span class="hist-adj-tag" title="Adjusted — entered ' + escHtml(String(r.totalizer_reading_af ?? 'blank')) + '">adj.</span>' : ''}</td>`).join('');
 
         const showDel = canDeleteAll ||
           (isSupervisorLevel(role) && isWithin24h(r.reading_date, r.reading_time)) ||
           (r.entered_by === username && isWithin24h(r.reading_date, r.reading_time));
+        // Canal readings can be edited (and the edit is tracked): water planners,
+        // supervisors and admins any time; others their own within 24 hours.
+        const showEdit = type === 'canal' && (isSupervisorLevel(role) ||
+          (r.entered_by === username && isWithin24h(r.reading_date, r.reading_time)));
+        const edited = type === 'canal' && r.adjusted_date
+          ? `<details class="hist-adj"><summary>Edited ${escHtml(fmtDate(r.adjusted_date))}${r.adjusted_time ? ' ' + escHtml(r.adjusted_time) : ''} by ${escHtml(r.adjusted_by_name || r.adjusted_by || '?')}</summary>
+              <div class="hist-adj-note">${escHtml(r.adjusted_note || '')}</div></details>` : '';
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
           <td>${d}${t ? `<div class="hist-time">${t}</div>` : ''}</td>
           ${valCells}
-          <td class="hist-notes">${r.notes || ''}</td>
-          <td>${showDel ? `<button class="hist-del-btn" data-id="${r.id}">${icon('delete')}</button>` : ''}</td>`;
+          <td class="hist-notes">${r.notes ? escHtml(r.notes) : ''}</td>
+          <td class="hist-actions">${showEdit ? `<button class="hist-edit-btn" data-id="${r.id}" title="Edit reading" aria-label="Edit reading">&#9998;</button>` : ''}${
+            showDel ? `<button class="hist-del-btn" data-id="${r.id}">${icon('delete')}</button>` : ''}</td>`;
         tbody.appendChild(tr);
+        // The edit trail gets its own line under the reading, so it stays
+        // readable on a phone while the table scrolls sideways
+        if (edited) {
+          tr.classList.add('hist-has-adj');
+          const at = document.createElement('tr');
+          at.className = 'hist-adj-row';
+          at.innerHTML = `<td colspan="${cols.length + 3}">${edited}</td>`;
+          tbody.appendChild(at);
+        }
+
+        if (showEdit) {
+          tr.querySelector('.hist-edit-btn').addEventListener('click', () =>
+            openCanalEdit(r.id, () => openHistoryModal(type, id, label)));
+        }
 
         if (showDel) {
           tr.querySelector('.hist-del-btn').addEventListener('click', async () => {
             if (!confirm('Delete this reading?')) return;
             try {
               await api('DELETE', `/api/history/${type}/${r.id}`);
+              if (tr.nextElementSibling?.classList.contains('hist-adj-row')) tr.nextElementSibling.remove();
               tr.remove();
               if (!tbody.children.length) {
                 body.innerHTML = '<div class="placeholder-msg" style="padding:16px">No history found.</div>';
@@ -1749,6 +1773,86 @@ async function openHistoryModal(type, id, label) {
     body.innerHTML = `<div class="placeholder-msg" style="color:var(--red-light);padding:16px">${err.message}</div>`;
   }
 }
+
+/* ── Canal reading edit (History → ✎) ─────────────────────────────────────────
+   Opens on top of the History popup. The server decides who may edit (water
+   planners / supervisors / admins any reading; others their own within 24 h)
+   and stamps adjusted_by / date / time itself — the read-only fields here only
+   show what will be saved. A new totalizer is stored in adjusted_af; the
+   operator's entry is kept. The adjustment note is prefilled with the previous
+   reading and needs a reason added (checked here and on the server). */
+let _canalEdit = null;
+async function openCanalEdit(readingId, onSaved) {
+  const modal = el('canal-edit-modal');
+  el('canal-edit-error').classList.add('hidden');
+  el('canal-edit-meta').innerHTML = 'Loading…';
+  modal.classList.remove('hidden');
+  try {
+    const r = await api('GET', `/api/canal-readings/${readingId}`);
+    _canalEdit = { r, onSaved };
+    const f = canalFields(r.structure_type);
+    const has = v => v != null && v !== '';
+    const show = {
+      flow: f.flow || has(r.instantaneous_flow_cfs), totalizer: f.totalizer || has(r.totalizer_reading_af) || has(r.adjusted_af),
+      gate: f.gate || has(r.gate_setting), head: f.head || has(r.head_reading_ft), derived: f.derived || has(r.derived_flow_cfs),
+    };
+    document.querySelectorAll('#canal-edit-modal .ce-f').forEach(g => g.classList.toggle('hidden', !show[g.dataset.f]));
+    el('ce-head-label').textContent = f.headLabel || 'Head (ft)';
+    el('canal-edit-meta').innerHTML = `<strong>${escHtml(r.structure_name)}</strong><br>
+      Entered by ${escHtml(r.entered_by_name || r.entered_by || '?')}`;
+    el('ce-date').value = r.reading_date;
+    el('ce-time').value = r.reading_time || '';
+    el('ce-flow').value = r.instantaneous_flow_cfs ?? '';
+    el('ce-totalizer').value = r.adjusted_af ?? r.totalizer_reading_af ?? '';
+    el('ce-totalizer-hint').textContent = r.adjusted_af != null
+      ? `Already adjusted — operator entered ${r.totalizer_reading_af ?? 'blank'}. Enter that number to remove the adjustment.`
+      : 'The operator’s entry is kept; a changed number is saved as the adjusted reading.';
+    el('ce-gate').value = r.gate_setting ?? '';
+    el('ce-head').value = r.head_reading_ft ?? '';
+    el('ce-derived').value = r.derived_flow_cfs ?? '';
+    el('ce-notes').value = r.notes ?? '';
+    el('ce-adj-by').value = r.adjuster.name;
+    el('ce-adj-date').value = r.adjuster.date;
+    el('ce-adj-time').value = r.adjuster.time;
+    el('ce-adj-note').value = r.prefill;
+  } catch (err) {
+    el('canal-edit-meta').innerHTML = '';
+    showError('canal-edit-error', err.message || 'Failed to load.');
+    _canalEdit = null;
+  }
+}
+function closeCanalEdit() {
+  el('canal-edit-modal').classList.add('hidden');
+  _canalEdit = null;
+}
+el('canal-edit-close').addEventListener('click', closeCanalEdit);
+el('canal-edit-cancel').addEventListener('click', closeCanalEdit);
+el('canal-edit-modal').addEventListener('click', e => { if (e.target === el('canal-edit-modal')) closeCanalEdit(); });
+el('canal-edit-save').addEventListener('click', async () => {
+  if (!_canalEdit) return;
+  const { r, onSaved } = _canalEdit;
+  el('canal-edit-error').classList.add('hidden');
+  const note = el('ce-adj-note').value.trim();
+  const pre = r.prefill.trim();
+  const reason = (note.startsWith(pre) ? note.slice(pre.length) : note).replace(/^\s*reason:\s*/i, '').trim();
+  if (!reason) return showError('canal-edit-error', 'Add a brief reason for the change after "Reason:".');
+  if (!el('ce-date').value || !el('ce-time').value) return showError('canal-edit-error', 'Date and time are required.');
+  const done = beginSave(el('canal-edit-save'));
+  try {
+    await api('PUT', `/api/canal-readings/${r.reading_id}`, {
+      reading_date: el('ce-date').value, reading_time: el('ce-time').value,
+      instantaneous_flow_cfs: el('ce-flow').value, totalizer: el('ce-totalizer').value,
+      gate_setting: el('ce-gate').value, head_reading_ft: el('ce-head').value,
+      derived_flow_cfs: el('ce-derived').value, notes: el('ce-notes').value, adjusted_note: note,
+    });
+    closeCanalEdit();
+    showToast('Reading updated', 'success');
+    canalLoaded = false;   // the Canal screen re-reads its last readings next visit
+    onSaved?.();
+  } catch (err) {
+    showError('canal-edit-error', err.message);
+  } finally { done(); }
+});
 
 /* ── Notes history ───────────────────────────────────────────────────────────
    Every past note for a reading item, newest first. Rendered in the shared
@@ -14047,6 +14151,7 @@ function openCanalAdjust(readingId, structureId, date) {
   input.placeholder = entered == null ? '' : cmReading(entered);
   el('canal-adjust-clear').disabled = !r.corrected;
   el('canal-adjust-error').classList.add('hidden');
+  el('canal-adjust-reason').value = '';
   el('canal-adjust-modal').classList.remove('hidden');
   setTimeout(() => input.focus(), 50);
 }
@@ -14058,10 +14163,13 @@ function closeCanalAdjust() {
 
 async function saveCanalAdjust(value) {
   if (!_canalAdjustTarget) return;
+  // Tracked like a History edit: a reason is required (the server checks too)
+  const note = el('canal-adjust-reason').value.trim();
+  if (!note) return showError('canal-adjust-error', 'Add a brief reason for the change.');
   const btn = value == null ? el('canal-adjust-clear') : el('canal-adjust-save');
   const done = beginSave(btn);
   try {
-    await api('PUT', `/api/canal-readings/${_canalAdjustTarget.readingId}/adjusted`, { adjusted_af: value });
+    await api('PUT', `/api/canal-readings/${_canalAdjustTarget.readingId}/adjusted`, { adjusted_af: value, note });
     closeCanalAdjust();
     showToast(value == null ? 'Correction removed' : 'Corrected reading saved', 'success');
     // The midnights either side move with it, so redraw the whole month.

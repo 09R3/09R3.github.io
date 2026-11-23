@@ -493,6 +493,30 @@ Two things to know:
   but you cannot pick it by name there. The **Monthly** tab's picker does offer
   a retired structure for any month in which it has readings.
 
+### Editing a canal reading (History → ✎)
+
+The canal History popup (Canal Readings screen and Ponds screen) has an edit
+button (✎) beside delete. It opens **Edit Reading** with the reading's fields
+filled in: date, time, flow, totalizer, gate, head, derived flow and notes.
+
+- **Who:** water planners, supervisors and admins can edit any reading at any
+  time. Other roles can edit only their own readings, within 24 hours of the
+  reading's date/time; after that the button disappears. The server checks the
+  same rule (`GET`/`PUT /api/canal-readings/:id`), so hiding the button isn't
+  the only control.
+- **Totalizer:** the operator's `totalizer_reading_af` is never changed. A new
+  number is saved in `adjusted_af` (which every report already uses in its
+  place). Entering the operator's original number removes the adjustment.
+- **Tracking:** `adjusted_by` (username), `adjusted_date` and `adjusted_time`
+  are shown read-only and set by the server from the session and its clock.
+  The **Adjustment Note** is prefilled with the previous reading (date, time,
+  who entered it, every value that was filled in) and needs a reason added
+  after "Reason:" before it will save. Each edit is appended to
+  `adjusted_note` with a timestamp and name, so the full trail is kept.
+  Saving with nothing changed is refused.
+- History marks an adjusted totalizer with **adj.** and shows "Edited {date}
+  by {name}" under the reading; tap it to read the trail.
+
 ### Canal report — Monthly tab
 
 Reports → Canal Readings has two tabs. **Daily** is the original date-range
@@ -536,7 +560,8 @@ how much water went through each turnout **midnight to midnight**:
   to correct a mis-keyed meter reading. The correction is stored in
   `readings_canal.adjusted_af`, the operator's entry is kept (and shown in the
   Note on export), the midnights either side are recalculated, and "Use
-  Original" removes it. `PUT /api/canal-readings/:id/adjusted` enforces the role.
+  Original" removes it. A reason is required and the change is logged like a
+  History edit (below). `PUT /api/canal-readings/:id/adjusted` enforces the role.
 - **Export:** CSV (one section per turnout), Excel (one sheet per turnout) and
   PDF (one page per turnout).
 
