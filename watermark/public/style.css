@@ -4558,3 +4558,23 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
   border-radius: 999px; padding: 3px 4px 3px 10px; font-size: 0.8rem; }
 .ds-link-chip button { background: none; border: 0; color: var(--text-dim); font-size: 1rem; cursor: pointer; padding: 0 4px; min-height: 28px; }
 .ds-link-add { flex: 1 1 180px; min-width: 0; max-width: 280px; padding-top: 6px; padding-bottom: 6px; font-size: 0.85rem; }
+.ds-refresh-box { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  border: 1px solid var(--accent); background: rgba(33,150,243,0.10); border-radius: var(--radius-sm);
+  padding: 8px 10px; margin-bottom: 8px; font-size: 0.85rem; }
+.ds-refresh-box .btn { min-height: 40px; flex-shrink: 0; }
+.ds-refresh-log { font-size: 0.8rem; color: var(--accent); text-align: center; margin: -4px 0 10px; line-height: 1.4; }
+.ds-table tfoot td { font-weight: 700; border-top: 2px solid var(--border); border-bottom: none; }
+.ms-flag-day { font-weight: 700; font-size: 0.8rem; margin: 6px 0 2px; color: var(--text); }
+.ms-flag-day:first-of-type { margin-top: 2px; }
+.ms-repeat { display: flex; flex-wrap: wrap; gap: 6px; }
+.ms-repeat-chip { background: var(--surface2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 0.8rem; }
+.ms-repeat-chip strong { color: var(--yellow); margin-left: 4px; }
+.sum-set-head { font-weight: 700; font-size: 0.85rem; margin: 14px 0 4px; color: var(--accent); }
+.sum-set-head:first-child { margin-top: 0; }
+.sum-set-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0;
+  border-bottom: 1px solid var(--border); font-size: 0.85rem; }
+.sum-set-row label { flex: 1; min-width: 0; }
+.sum-set-in { display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap; color: var(--text-dim); }
+.sum-set-in input[type=number] { width: 80px; }
+.sum-unit { width: 2.4em; }
+.sum-set-in input[type=time] { width: 120px; }

@@ -7653,6 +7653,7 @@ const SETTINGS_PANEL_NAMES = {
   usermgmt:         'User Management',
   chargecodes:      'Charge Code Settings',
   'time-off':       'Time Off Settings',
+  summary:          'Summary Settings',
 };
 function openSettingsPanel(panelId) {
   el('settings-main').classList.add('hidden');
@@ -7671,6 +7672,7 @@ function openSettingsPanel(panelId) {
   if (panelId === 'scada-roles')    initScadaRolesPanel();
   if (panelId === 'chargecodes')    initChargeCodesSettings();
   if (panelId === 'time-off')       initTimeOffSettingsPanel();
+  if (panelId === 'summary')        initSummarySettingsPanel();
   if (panelId === 'appinfo') {
     const ls = localStorage.getItem('watermark-last-sync');
     el('settings-last-sync').textContent = ls ? new Date(ls).toLocaleString() : 'Never';
@@ -11663,7 +11665,7 @@ function initReportsScreen() {
 }
 
 const REPORT_PANEL_NAMES = {
-  daily:        'Daily Summary',
+  daily:        'Summary',
   vehicles:     'Vehicles',
   kf:           'KF Monthly',
   maintenance:  'Maintenance Issues',
@@ -11711,17 +11713,31 @@ el('screen-reports').addEventListener('click', e => {
 // one after midnight, and marks what was added or changed after 3:30.
 let dsDay = null, lastDailySummary = null, _dsSeq = 0;
 const dsLocalDate = d => d.toLocaleDateString('en-CA');
-const DS_STATE = {
-  preview: 'Preview — the day’s report is saved at 3:30 PM',
-  open:    'Saved at 3:30 PM · updates until midnight',
-  final:   'Final',
-  live:    'No 3:30 copy for this day — built from current readings',
-};
+// The time the day's copy is saved (Settings → Summary Settings), e.g. "3:30 PM"
+function dsSnapLabel(d, short = false) {
+  const [h, m] = String(d?.settings?.snapshot_time || '15:30').split(':').map(Number);
+  const t = `${h % 12 || 12}:${String(m).padStart(2, '0')}`;
+  return short ? t : `${t} ${h < 12 ? 'AM' : 'PM'}`;
+}
+function dsStateText(d) {
+  const at = dsSnapLabel(d);
+  return {
+    preview: `Preview — the day’s report is saved at ${at}`,
+    open:    `Saved at ${at} · updates until midnight`,
+    final:   'Final',
+    live:    `No ${dsSnapLabel(d, true)} copy for this day — built from current readings`,
+  }[d.state] || d.state;
+}
+// "Numbers changed — report refreshed …" lines, oldest first
+function dsRefreshLines(d) {
+  return (d.refreshes || []).map(r => `Numbers changed — report refreshed ${dsFmtStamp(r.at)} by ${r.by}`
+    + ` (${r.changes} row${r.changes === 1 ? '' : 's'} changed)`);
+}
 const DS_SECTION_NAMES = { canal: 'Canal', gauges: 'Staff Gauge', wells: 'Well', order: 'Water Order', plants: 'Pumping Plant' };
 
 function initDailySummaryPanel() {
   if (!dsDay) dsDay = todayISO();
-  loadDailySummary();
+  dsSetMode(dsMode);   // reopens on the tab last used
 }
 
 function dsSetDay(day) {
@@ -11766,16 +11782,16 @@ function dsFmtStamp(ts) {
 function dsStateLine(d) {
   // Readings only — order lines and plant totals move with them
   const changes = Object.keys(d.marks || {}).filter(k => /^(canal|gauge|well):/.test(k)).length + (d.removed || []).length;
-  const parts = [DS_STATE[d.state] || d.state];
+  const parts = [dsStateText(d)];
   if (d.state === 'final' && d.final_at) parts[0] = `Final · saved ${dsFmtStamp(d.final_at)}`;
-  if (d.snapshot_at && changes) parts.push(`${changes} change${changes === 1 ? '' : 's'} after 3:30 PM`);
+  if (d.snapshot_at && changes) parts.push(`${changes} change${changes === 1 ? '' : 's'} after ${dsSnapLabel(d)}`);
   if (d.changed_since_final) parts.push(`${d.changed_since_final} reading${d.changed_since_final === 1 ? '' : 's'} edited since it was finalized`);
   return parts.join(' · ');
 }
 // "after 3:30" badge for rows added or changed since the 3:30 snapshot
 function dsMarkHtml(d, r) {
   const m = d.marks?.[r.key];
-  return m ? ` <span class="ds-mark">${m === 'added' ? 'added' : 'changed'} after 3:30</span>` : '';
+  return m ? ` <span class="ds-mark">${m === 'added' ? 'added' : 'changed'} after ${dsSnapLabel(d, true)}</span>` : '';
 }
 // Every flag in the report, in section order, for the list at the top
 function dsAllFlags(d) {
@@ -11847,14 +11863,22 @@ function renderDailySummary(d) {
         `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul></div>`
     : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary.</div>';
   const removed = (d.removed || []).length
-    ? `<div class="ds-note">Removed after 3:30 PM: ${d.removed.map(escHtml).join(', ')}</div>` : '';
+    ? `<div class="ds-note">Removed after ${dsSnapLabel(d)}: ${d.removed.map(escHtml).join(', ')}</div>` : '';
+  const cfg = d.settings || {};
+  // A finished day whose readings were corrected since: offer to rebuild it
+  const refreshBox = d.state === 'final' && d.changed_since_final > 0 && isSupervisorLevel(currentUser?.role)
+    ? `<div class="ds-refresh-box"><span>${d.changed_since_final} reading${d.changed_since_final === 1 ? ' on this report was' : 's on this report were'}
+        changed in the database after it was finished.</span>
+        <button class="btn btn-save btn-sm" id="ds-refresh-btn">Refresh Numbers</button></div>` : '';
+  const refreshLog = dsRefreshLines(d).length
+    ? `<div class="ds-refresh-log">${dsRefreshLines(d).map(t => `<div>&#8635; ${escHtml(t)}</div>`).join('')}</div>` : '';
 
   el('ds-output').innerHTML = `
     <div class="report-card ds-card">
       <div class="report-title">Daily Summary</div>
       <div class="report-subtitle">${escHtml(dsFmtDate(d.day))}</div>
       <div class="ds-state ds-state-${d.state}">${escHtml(dsStateLine(d))}</div>
-      ${flagBox}${removed}
+      ${refreshLog}${refreshBox}${flagBox}${removed}
       <div class="ds-counts">${d.canal.length} canal · ${d.gauges.length} staff gauge · ${d.wells.length} well reading${d.wells.length === 1 ? '' : 's'}</div>
       <div class="report-section-title">Canal Readings</div>${canal}
       <div class="report-section-title">Staff Gauges</div>${gauges}
@@ -11862,11 +11886,36 @@ function renderDailySummary(d) {
       <div class="report-section-title ds-sec-row">Water Order vs Read
         <button class="btn btn-secondary btn-xs" id="ds-links-btn">Link Turnouts</button></div>${order}
       <div class="report-section-title">Pumping Plants</div>${plants}
-      <div class="ds-note">Totalizer: AF since the last reading vs what its CFS would give over that time; flagged if backwards,
-        or off by more than 25% and 1 AF. Staff gauge: above max, or more than 1 ft from the last reading.
-        Water order: read CFS (latest that day, at the linked structures) more than 5 cfs and 10% from ordered.</div>
+      <div class="ds-note">${escHtml(dsLimitsText(cfg))}</div>
     </div>`;
   el('ds-links-btn').addEventListener('click', openDsLinks);
+  el('ds-refresh-btn')?.addEventListener('click', () => refreshDailySummary(d));
+}
+
+// The limits a report was built with, in words (screen, CSV and PDF)
+function dsLimitsText(c) {
+  const v = (k, def) => (c[k] ?? def);
+  return `Totalizer: AF since the last reading vs what its CFS would give over that time (last reading within `
+    + `${v('totalizer_max_days', 7)} days); flagged if backwards, or off by more than ${v('totalizer_tol_pct', 25)}% and `
+    + `${v('totalizer_min_af', 1)} AF. Staff gauge: above max, or more than ${v('gauge_jump_ft', 1)} ft from the last reading. `
+    + `Water order: read CFS (latest that day, at the linked structures) more than ${v('order_tol_cfs', 5)} cfs and `
+    + `${v('order_tol_pct', 10)}% from ordered. Limits are set in Settings → Summary Settings.`;
+}
+
+async function refreshDailySummary(d) {
+  const n = d.changed_since_final;
+  if (!confirm(`Rebuild ${dsFmtDate(d.day)} from the database as it is now?\n\n`
+    + `${n} reading${n === 1 ? ' has' : 's have'} changed. The report will note that the numbers were refreshed, when and by whom.`)) return;
+  const btn = el('ds-refresh-btn');
+  const _save = beginSave(btn);
+  try {
+    await api('POST', '/api/reports/daily-summary/refresh', { date: d.day });
+    showToast('Report refreshed', 'success');
+    loadDailySummary();
+  } catch (err) {
+    showToast(err.message, 'error');
+    _save();
+  }
 }
 
 // ── Link water order lines to canal structures ──
@@ -11941,19 +11990,21 @@ function dsCsv(d) {
   const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
   const line = a => a.map(q).join(',');
   const chk = r => (r.flags || []).join('; ');
-  const mark = r => ({ added: 'Added after 3:30', changed: 'Changed after 3:30' }[d.marks?.[r.key]] || '');
-  const out = [line([`Daily Summary — ${d.day}`]), line([dsStateLine(d)]), '',
+  const snap = dsSnapLabel(d, true);
+  const mark = r => ({ added: `Added after ${snap}`, changed: `Changed after ${snap}` }[d.marks?.[r.key]] || '');
+  const out = [line([`Daily Summary — ${d.day}`]), line([dsStateLine(d)]), ...dsRefreshLines(d).map(t => line([t])), '',
     line(['Flagged']), ...dsAllFlags(d).map(f => line([`${DS_SECTION_NAMES[f.sec]} · ${f.name} ${f.time}`.trim(), f.text])), '',
-    line(['Canal Readings']), line(['Structure', 'Time', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Entered by', 'Notes', 'Check', 'After 3:30']),
+    line(['Canal Readings']), line(['Structure', 'Time', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Entered by', 'Notes', 'Check', `After ${snap}`]),
     ...d.canal.map(r => line([r.name, r.time, r.cfs, r.totalizer, r.af_since, r.expected_af, r.entered_by, r.notes, chk(r), mark(r)])), '',
-    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Time', 'Level ft', 'Previous', 'Change', 'Max', 'Entered by', 'Check', 'After 3:30']),
+    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Time', 'Level ft', 'Previous', 'Change', 'Max', 'Entered by', 'Check', `After ${snap}`]),
     ...d.gauges.map(r => line([r.location, r.name, r.time, r.level, r.prev_level, r.change, r.max_gauge, r.entered_by, chk(r), mark(r)])), '',
-    line(['Wells']), line(['Well', 'Time', 'On/Off', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Check', 'After 3:30']),
+    line(['Wells']), line(['Well', 'Time', 'On/Off', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Check', `After ${snap}`]),
     ...d.wells.map(r => line([r.name, r.time, r.on_off, r.cfs, r.totalizer, r.af_since, r.expected_af, chk(r), mark(r)])), '',
     line(['Water Order vs Read']), line(['Line', 'Section', 'Ordered CFS', 'Read CFS', 'Diff', 'Check']),
     ...(d.order?.lines || []).map(r => line([r.label, r.section, r.ordered, r.linked ? r.actual : 'not linked', r.diff, chk(r)])), '',
     line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps run', 'Readings', 'Check']),
-    ...d.plants.map(r => line([r.name, r.pump_hours, `${r.pumps_run}/${r.pumps}`, r.readings, chk(r)])),
+    ...d.plants.map(r => line([r.name, r.pump_hours, `${r.pumps_run}/${r.pumps}`, r.readings, chk(r)])), '',
+    line([dsLimitsText(d.settings || {})]),
   ];
   return out.join('\r\n');
 }
@@ -11974,11 +12025,13 @@ const DS_PDF_CSS = `
   .fl td { font-size: 7pt; color: #92400e; border-bottom: 0.5px solid #ddd; padding-left: 10px; }
   .m { font-size: 6.5pt; color: #1d4ed8; }
   .note { font-size: 6.8pt; color: #333; margin-top: 4px; }
+  .ds-p-refresh { font-size: 7.5pt; color: #1d4ed8; text-align: center; margin-bottom: 2px; }
+  .ms-p-flag-day { font-weight: 700; font-size: 7.5pt; margin-top: 3px; }
   tr { page-break-inside: avoid; }`;
 
 function buildDailySummaryPdfHtml(d) {
   const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
-  const mk = r => (d.marks?.[r.key] ? ` <span class="m">(${d.marks[r.key]} after 3:30)</span>` : '');
+  const mk = r => (d.marks?.[r.key] ? ` <span class="m">(${d.marks[r.key]} after ${dsSnapLabel(d, true)})</span>` : '');
   const tbl = (head, rows, cells) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
     rows.map(r => `<tr${(r.flags || []).length ? ' class="f"' : ''}>${cells(r)}</tr>${(r.flags || []).length
       ? `<tr class="fl"><td colspan="${head.length}">&#9888; ${r.flags.map(escHtml).join(' &nbsp;&#9888; ')}</td></tr>` : ''}`).join('')}</tbody></table>`
@@ -11987,6 +12040,7 @@ function buildDailySummaryPdfHtml(d) {
   return `
     <div class="ds-p-title">Daily Summary — ${escHtml(dsFmtDate(d.day))}</div>
     <div class="ds-p-sub">${escHtml(dsStateLine(d))}</div>
+    ${dsRefreshLines(d).map(t => `<div class="ds-p-refresh">&#8635; ${escHtml(t)}</div>`).join('')}
     <div class="ds-p-flags">${flags.length ? `<strong>&#9888; ${flags.length} to check</strong>${flags.map(f =>
       `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`
       : 'No readings out of the ordinary.'}</div>
@@ -12009,10 +12063,232 @@ function buildDailySummaryPdfHtml(d) {
     <div class="ds-p-h">Pumping Plants</div>
     ${tbl([['Plant'], ['Pump hours', 1], ['Pumps run', 1], ['Readings', 1]], d.plants, r =>
       `<td>${escHtml(r.name)}</td><td class="n">${f2(r.pump_hours, 1)}</td><td class="n">${r.pumps_run}/${r.pumps}</td><td class="n">${r.readings}</td>`)}
-    ${(d.removed || []).length ? `<div class="note">Removed after 3:30 PM: ${d.removed.map(escHtml).join(', ')}</div>` : ''}
-    <div class="note">Totalizer flagged if backwards, or off from what its CFS implies by more than 25% and 1 AF.
-      Staff gauge flagged above max or more than 1 ft from the last reading.</div>`;
+    ${(d.removed || []).length ? `<div class="note">Removed after ${dsSnapLabel(d)}: ${d.removed.map(escHtml).join(', ')}</div>` : ''}
+    <div class="note">${escHtml(dsLimitsText(d.settings || {}))}</div>`;
 }
+
+// ── Summary → Monthly ─────────────────────────────────────────────────────────
+// The month's flags (grouped by day), the names flagged on more than one day,
+// monthly totals (canal AF, well AF, pump hours) and staff gauge ranges.
+// Built on the server (buildMonthlySummary).
+let dsMode = 'daily', msMonth = null, lastMonthlySummary = null, _msSeq = 0;
+const msThisMonth = () => todayISO().slice(0, 7);
+
+function dsSetMode(mode) {
+  dsMode = mode;
+  document.querySelectorAll('#ds-mode-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === mode));
+  const monthly = mode === 'monthly';
+  el('ds-daily-bar').classList.toggle('hidden', monthly);
+  el('ds-output').classList.toggle('hidden', monthly);
+  el('ms-bar').classList.toggle('hidden', !monthly);
+  el('ms-output').classList.toggle('hidden', !monthly);
+  if (monthly) { if (!msMonth) msMonth = msThisMonth(); loadMonthlySummary(); }
+  else loadDailySummary();
+}
+document.querySelectorAll('#ds-mode-seg .seg-btn').forEach(b => b.addEventListener('click', () => dsSetMode(b.dataset.val)));
+
+function msShift(by) {
+  const [y, m] = msMonth.split('-').map(Number);
+  const d = new Date(y, m - 1 + by, 1);
+  msSetMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+}
+function msSetMonth(month) {
+  const max = msThisMonth();
+  msMonth = month > max ? max : month;
+  loadMonthlySummary();
+}
+el('ms-prev').addEventListener('click', () => msShift(-1));
+el('ms-next').addEventListener('click', () => msShift(1));
+el('ms-month').addEventListener('change', () => { if (el('ms-month').value) msSetMonth(el('ms-month').value); });
+
+async function loadMonthlySummary() {
+  const seq = ++_msSeq;
+  el('ms-month').value = msMonth;
+  el('ms-month').max = msThisMonth();
+  el('ms-next').disabled = msMonth >= msThisMonth();
+  const out = el('ms-output');
+  out.innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  try {
+    const data = await api('GET', `/api/reports/monthly-summary?month=${msMonth}`);
+    if (seq !== _msSeq) return;
+    lastMonthlySummary = data;
+    renderMonthlySummary(data);
+  } catch (err) {
+    if (seq !== _msSeq) return;
+    lastMonthlySummary = null;
+    out.innerHTML = /not started yet/.test(err.message || '')
+      ? `<div class="placeholder-msg">${escHtml(err.message)}.</div>`
+      : '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+function msFmtMonth(month) {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+const msFmtDay = day => new Date(`${day}T12:00`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+const msRange = m => (m.through_today ? `${msFmtMonth(m.month)} · through ${msFmtDay(m.last)}` : msFmtMonth(m.month));
+function msByDay(flags) {
+  const days = new Map();
+  flags.forEach(f => { if (!days.has(f.day)) days.set(f.day, []); days.get(f.day).push(f); });
+  return [...days.entries()];
+}
+const msSum = (rows, k) => rows.reduce((t, r) => t + (r[k] || 0), 0);
+const msEst = r => [r.start_est && 'start', r.end_est && 'end'].filter(Boolean).join(' & ');
+
+function renderMonthlySummary(m) {
+  const empty = what => `<div class="placeholder-msg">No ${what} found.</div>`;
+  const tbl = (cols, rows, rowFn, foot) => `<div class="report-scroll"><table class="report-table ds-table">
+    <thead><tr>${cols.map(c => `<th${c.num ? ' class="report-num"' : ''}>${c.label}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr${r._warn ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>`).join('')}</tbody>
+    ${foot ? `<tfoot><tr>${foot}</tr></tfoot>` : ''}</table></div>`;
+
+  const flagsHtml = m.flags.length
+    ? `<div class="ds-flags ds-flags-warn"><div class="ds-flags-head">&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</div>
+        ${msByDay(m.flags).map(([day, fs]) => `<div class="ms-flag-day">${escHtml(msFmtDay(day))}</div><ul>${fs.map(f =>
+          `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul>`).join('')}</div>`
+    : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary this month.</div>';
+  const repeat = m.repeat.length
+    ? `<div class="report-section-title">Flagged on more than one day</div>
+       <div class="ms-repeat">${m.repeat.map(r => `<span class="ms-repeat-chip">${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)}
+         <strong>${r.days} days</strong></span>`).join('')}</div>` : '';
+
+  const canal = m.canal.length ? tbl(
+    [{ label: 'Turnout / turn-in' }, { label: 'AF', num: true }, { label: 'Days', num: true }],
+    m.canal, r => `<td>${escHtml(r.name)}${r.pending ? ` <span class="ds-dim">${r.pending} day${r.pending === 1 ? '' : 's'} pending</span>` : ''}</td>
+      <td class="report-num">${dsFmt(r.af)}</td><td class="report-num">${r.days}</td>`,
+    `<td>Total</td><td class="report-num">${m.canal.some(r => r.af != null) ? dsFmt(msSum(m.canal, 'af')) : '—'}</td><td></td>`) : empty('canal readings');
+
+  const wells = m.wells.length ? tbl(
+    [{ label: 'Well' }, { label: 'Area' }, { label: 'AF', num: true }, { label: 'Readings', num: true }],
+    m.wells, r => `<td>${escHtml(r.name)}${msEst(r) ? ` <span class="ds-dim">est. ${msEst(r)}</span>` : ''}</td>
+      <td>${escHtml(r.area)}</td><td class="report-num">${dsFmt(r.af)}</td><td class="report-num">${r.readings}</td>`,
+    `<td>Total</td><td></td><td class="report-num">${dsFmt(msSum(m.wells, 'af'))}</td><td></td>`) : empty('well totalizer readings');
+
+  const plants = m.plants.length ? tbl(
+    [{ label: 'Plant' }, { label: 'Pump hours', num: true }, { label: 'Pumps', num: true }],
+    m.plants, r => `<td>${escHtml(r.name)}</td><td class="report-num">${dsFmt(r.pump_hours, 1)}</td><td class="report-num">${r.pumps}</td>`)
+    : empty('pumping plant readings');
+
+  const gauges = m.gauges.length ? tbl(
+    [{ label: 'Pond / Outlet' }, { label: 'Low', num: true }, { label: 'High', num: true }, { label: 'Last', num: true },
+     { label: 'Max', num: true }, { label: 'Days over', num: true }, { label: 'Readings', num: true }],
+    m.gauges.map(r => ({ ...r, _warn: r.days_over > 0 })),
+    r => `<td>${escHtml(r.name)}${r.location ? ` <span class="ds-dim">${escHtml(r.location)}</span>` : ''}</td>
+      <td class="report-num">${dsFmt(r.low)}</td><td class="report-num">${dsFmt(r.high)}</td>
+      <td class="report-num">${dsFmt(r.last)} <span class="ds-dim">${escHtml(msFmtDay(r.last_date))}</span></td>
+      <td class="report-num">${r.max_gauge == null ? '' : dsFmt(r.max_gauge)}</td>
+      <td class="report-num">${r.days_over || ''}</td><td class="report-num">${r.readings}</td>`) : empty('staff gauge readings');
+
+  el('ms-output').innerHTML = `
+    <div class="report-card ds-card">
+      <div class="report-title">Monthly Summary</div>
+      <div class="report-subtitle">${escHtml(msRange(m))}</div>
+      ${flagsHtml}${repeat}
+      <div class="report-section-title">Canal Turnouts — AF for the month</div>${canal}
+      <div class="report-section-title">Wells — AF for the month</div>${wells}
+      <div class="report-section-title">Pumping Plants — pump hours</div>${plants}
+      <div class="report-section-title">Staff Gauges — range for the month</div>${gauges}
+      <div class="ds-note">Flags come from each day's finished Daily Summary (refreshed copies included), or are built from the
+        readings for days not finished yet. Canal AF is midnight to midnight, as on the Canal Monthly report; well AF is the
+        totalizer change across the month, estimated between readings at the ends (est.).</div>
+    </div>`;
+}
+
+el('ms-export-btn').addEventListener('click', () => {
+  if (!lastMonthlySummary) return showToast('No report data to export', 'error');
+  exportContext = 'monthly-summary';
+  el('export-modal-subtitle').textContent = `Monthly Summary — ${msRange(lastMonthlySummary)}`;
+  el('export-modal').classList.remove('hidden');
+});
+
+function msCsv(m) {
+  const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+  const line = a => a.map(q).join(',');
+  return [line([`Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`]), '',
+    line(['Flagged on more than one day', 'Days']), ...m.repeat.map(r => line([`${DS_SECTION_NAMES[r.sec]} · ${r.name}`, r.days])), '',
+    line(['Flags']), line(['Date', 'Section', 'Name', 'Time', 'Check']),
+    ...m.flags.map(f => line([f.day, DS_SECTION_NAMES[f.sec], f.name, f.time, f.text])), '',
+    line(['Canal Turnouts']), line(['Turnout / turn-in', 'AF', 'Days with AF', 'Days pending']),
+    ...m.canal.map(r => line([r.name, r.af, r.days, r.pending])), line(['Total', msSum(m.canal, 'af').toFixed(2)]), '',
+    line(['Wells']), line(['Well', 'Area', 'AF', 'Readings', 'Estimated ends']),
+    ...m.wells.map(r => line([r.name, r.area, r.af, r.readings, msEst(r)])), line(['Total', '', msSum(m.wells, 'af').toFixed(2)]), '',
+    line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps']), ...m.plants.map(r => line([r.name, r.pump_hours, r.pumps])), '',
+    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Low', 'High', 'Last', 'Last read', 'Max', 'Days above max', 'Readings']),
+    ...m.gauges.map(r => line([r.location, r.name, r.low, r.high, r.last, r.last_date, r.max_gauge, r.days_over, r.readings])),
+  ].join('\r\n');
+}
+
+function buildMonthlySummaryPdfHtml(m) {
+  const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
+  const tbl = (head, rows, cells, foot) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
+    rows.map(r => `<tr${r._warn ? ' class="f"' : ''}>${cells(r)}</tr>`).join('')}${foot ? `<tr>${foot}</tr>` : ''}</tbody></table>`
+    : '<div class="note">None.</div>';
+  return `
+    <div class="ds-p-title">Monthly Summary — ${escHtml(msFmtMonth(m.month))}</div>
+    <div class="ds-p-sub">${m.through_today ? `Through ${escHtml(msFmtDay(m.last))}` : ''}</div>
+    <div class="ds-p-flags">${m.flags.length ? `<strong>&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</strong>${
+      msByDay(m.flags).map(([day, fs]) => `<div class="ms-p-flag-day">${escHtml(msFmtDay(day))}</div>${fs.map(f =>
+        `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`).join('')}`
+      : 'No readings out of the ordinary this month.'}</div>
+    ${m.repeat.length ? `<div class="note"><strong>Flagged on more than one day:</strong> ${m.repeat.map(r =>
+      `${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)} (${r.days})`).join(', ')}</div>` : ''}
+    <div class="ds-p-h">Canal Turnouts — AF</div>
+    ${tbl([['Turnout / turn-in'], ['AF', 1], ['Days', 1], ['Pending', 1]], m.canal, r =>
+      `<td>${escHtml(r.name)}</td><td class="n">${f2(r.af)}</td><td class="n">${r.days}</td><td class="n">${r.pending || ''}</td>`,
+      `<td><strong>Total</strong></td><td class="n"><strong>${m.canal.some(r => r.af != null) ? f2(msSum(m.canal, 'af')) : '—'}</strong></td><td></td><td></td>`)}
+    <div class="ds-p-h">Wells — AF</div>
+    ${tbl([['Well'], ['Area'], ['AF', 1], ['Readings', 1]], m.wells, r =>
+      `<td>${escHtml(r.name)}${msEst(r) ? ` <span class="m">(est. ${msEst(r)})</span>` : ''}</td><td>${escHtml(r.area)}</td><td class="n">${f2(r.af)}</td><td class="n">${r.readings}</td>`,
+      `<td><strong>Total</strong></td><td></td><td class="n"><strong>${f2(msSum(m.wells, 'af'))}</strong></td><td></td>`)}
+    <div class="ds-p-h">Pumping Plants — pump hours</div>
+    ${tbl([['Plant'], ['Pump hours', 1], ['Pumps', 1]], m.plants, r =>
+      `<td>${escHtml(r.name)}</td><td class="n">${f2(r.pump_hours, 1)}</td><td class="n">${r.pumps}</td>`)}
+    <div class="ds-p-h">Staff Gauges — range</div>
+    ${tbl([['Pond / Outlet'], ['Location'], ['Low', 1], ['High', 1], ['Last', 1], ['Max', 1], ['Days over', 1], ['Readings', 1]],
+      m.gauges.map(r => ({ ...r, _warn: r.days_over > 0 })), r =>
+      `<td>${escHtml(r.name)}</td><td>${escHtml(r.location)}</td><td class="n">${f2(r.low)}</td><td class="n">${f2(r.high)}</td>
+       <td class="n">${f2(r.last)}${r.last_date ? ` <span class="m">${escHtml(msFmtDay(r.last_date))}</span>` : ''}</td><td class="n">${f2(r.max_gauge)}</td>
+       <td class="n">${r.days_over || ''}</td><td class="n">${r.readings}</td>`)}`;
+}
+
+// ── Settings → Summary Settings ──
+const SUM_KEYS = ['totalizer_tol_pct', 'totalizer_min_af', 'totalizer_max_days', 'gauge_jump_ft', 'order_tol_cfs', 'order_tol_pct', 'snapshot_time'];
+let _sumDefaults = null;
+function sumFill(v) { SUM_KEYS.forEach(k => { el('sum-' + k).value = v[k] ?? ''; }); }
+async function initSummarySettingsPanel() {
+  const msg = el('sum-settings-msg');
+  el('sum-settings-form').classList.add('hidden');
+  msg.textContent = 'Loading…'; msg.classList.remove('hidden');
+  try {
+    const r = await api('GET', '/api/settings/summary');
+    _sumDefaults = r.defaults;
+    Object.entries(r.limits || {}).forEach(([k, [lo, hi]]) => { el('sum-' + k).min = lo; el('sum-' + k).max = hi; });
+    sumFill(r.settings);
+    msg.classList.add('hidden');
+    el('sum-settings-form').classList.remove('hidden');
+  } catch {
+    msg.textContent = 'Failed to load.';
+  }
+}
+el('sum-settings-defaults-btn').addEventListener('click', () => {
+  if (!_sumDefaults) return;
+  sumFill(_sumDefaults);
+  showToast('Defaults filled in — tap Save to keep them');
+});
+el('sum-settings-save-btn').addEventListener('click', async () => {
+  const body = {};
+  SUM_KEYS.forEach(k => { body[k] = k === 'snapshot_time' ? el('sum-' + k).value : el('sum-' + k).value.trim(); });
+  const _save = beginSave(el('sum-settings-save-btn'));
+  try {
+    await api('PUT', '/api/settings/summary', body);
+    showToast('Summary settings saved', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    _save();
+  }
+});
 
 // ── Vehicles Panel ────────────────────────────────────────────────────────────
 function updateReportsMonthLabel() {
@@ -14296,6 +14572,11 @@ el('export-csv-btn').addEventListener('click', async () => {
     return;
   }
 
+  if (exportContext === 'monthly-summary') {
+    if (!lastMonthlySummary) return;
+    await shareFile(new Blob([msCsv(lastMonthlySummary)], { type: 'text/csv' }), `MonthlySummary_${lastMonthlySummary.month}.csv`, 'Monthly Summary');
+    return;
+  }
   if (exportContext === 'daily-summary') {
     if (!lastDailySummary) return;
     await shareFile(new Blob([dsCsv(lastDailySummary)], { type: 'text/csv' }), `DailySummary_${lastDailySummary.day}.csv`, 'Daily Summary');
@@ -14406,6 +14687,14 @@ el('export-xlsx-btn').addEventListener('click', async () => {
       const res = await fetch(`/api/reports/vehicle-service/export?token=${token}`);
       if (!res.ok) throw new Error('Export failed');
       await shareFile(await res.blob(), 'LastService.xlsx', 'Last Service');
+      return;
+    }
+    if (exportContext === 'monthly-summary') {
+      if (!lastMonthlySummary) throw new Error('No report data to export');
+      const { token } = await api('POST', '/api/reports/download-token', {});
+      const res = await fetch(`/api/reports/monthly-summary/export?month=${lastMonthlySummary.month}&token=${token}`);
+      if (!res.ok) throw new Error('Export failed');
+      await shareFile(await res.blob(), `MonthlySummary_${lastMonthlySummary.month}.xlsx`, 'Monthly Summary');
       return;
     }
     if (exportContext === 'daily-summary') {
@@ -14720,6 +15009,9 @@ el('export-pdf-btn').addEventListener('click', async () => {
       const card = el('report-output').querySelector('.report-card');
       if (!card) throw new Error('No report to export');
       await sharePdfFromHtml(card.outerHTML, REPORT_PDF_CSS, 'LastService', 'Last Service');
+    } else if (exportContext === 'monthly-summary') {
+      if (!lastMonthlySummary) throw new Error('No report to export');
+      await sharePdfFromHtml(buildMonthlySummaryPdfHtml(lastMonthlySummary), DS_PDF_CSS, `MonthlySummary_${lastMonthlySummary.month}`, 'Monthly Summary');
     } else if (exportContext === 'daily-summary') {
       if (!lastDailySummary) throw new Error('No report to export');
       await sharePdfFromHtml(buildDailySummaryPdfHtml(lastDailySummary), DS_PDF_CSS, `DailySummary_${lastDailySummary.day}`, 'Daily Summary');

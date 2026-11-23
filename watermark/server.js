@@ -5054,14 +5054,40 @@ app.get('/api/reports/pumping-plant/export', async (req, res) => {
 // Totalizer check (canal turnouts and wells): acre-feet since the previous
 // reading vs what the recorded CFS would give over that time (average of the
 // two readings' CFS × hours / 12.1). Flagged when it went backwards, or when it
-// is off by more than DS_TOTALIZER_TOL and by more than DS_TOTALIZER_MIN_AF.
-const DS_TOTALIZER_TOL    = 0.25;   // 25 %
-const DS_TOTALIZER_MIN_AF = 1;      // ignore differences under 1 AF
-const DS_TOTALIZER_MAX_DAYS = 7;    // longer gaps: flow likely changed, no estimate
-const DS_GAUGE_JUMP_FT    = 1;      // staff gauge change from previous reading
-const DS_ORDER_TOL_CFS    = 5;      // water order vs read: flag beyond max(5 cfs, 10 %)
-const DS_ORDER_TOL_PCT    = 0.10;
-const DS_SNAPSHOT_TIME    = '15:30';
+// is off by more than totalizer_tol_pct and by more than totalizer_min_af.
+//
+// The limits are set in Settings → Admin → Summary Settings (app_settings
+// 'summary_settings'); these are the defaults. Each saved copy keeps the limits
+// it was built with (data.settings), so a finished day doesn't change when the
+// limits do — until it's refreshed.
+const DS_DEFAULTS = Object.freeze({
+  totalizer_tol_pct:  25,      // totalizer vs flow: % off …
+  totalizer_min_af:   1,       // … and AF off, both needed to flag
+  totalizer_max_days: 7,       // longer gaps: flow likely changed, no estimate
+  gauge_jump_ft:      1,       // staff gauge change from previous reading
+  order_tol_cfs:      5,       // water order vs read: flag beyond max(cfs, % of order)
+  order_tol_pct:      10,
+  snapshot_time:      '15:30', // when the day's copy is saved
+});
+const DS_SETTINGS_KEY = 'summary_settings';
+// [min, max] for each number; snapshot_time is HH:MM
+const DS_LIMITS = {
+  totalizer_tol_pct: [1, 500], totalizer_min_af: [0, 1000], totalizer_max_days: [1, 60],
+  gauge_jump_ft: [0.01, 100], order_tol_cfs: [0, 1000], order_tol_pct: [0, 500],
+};
+async function dsSettings() {
+  const cfg = { ...DS_DEFAULTS };
+  try {
+    const { rows } = await pool.query('SELECT value FROM app_settings WHERE key = $1', [DS_SETTINGS_KEY]);
+    const saved = rows.length ? JSON.parse(rows[0].value) : {};
+    for (const [k, [lo, hi]] of Object.entries(DS_LIMITS)) {
+      const v = Number(saved[k]);
+      if (saved[k] != null && Number.isFinite(v) && v >= lo && v <= hi) cfg[k] = v;
+    }
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(saved.snapshot_time || '')) cfg.snapshot_time = saved.snapshot_time;
+  } catch { /* defaults */ }
+  return cfg;
+}
 const DS_LINKS_KEY        = 'water_order_structure_links';
 
 pool.query(`
@@ -5072,7 +5098,8 @@ pool.query(`
     final        JSONB,
     final_at     TIMESTAMPTZ
   )
-`).catch(err => console.error('Migration error (daily_summaries):', err.message));
+`).then(() => pool.query(`ALTER TABLE daily_summaries ADD COLUMN IF NOT EXISTS refreshes JSONB DEFAULT '[]'::jsonb`))
+  .catch(err => console.error('Migration error (daily_summaries):', err.message));
 
 const dsNum = v => (v == null || v === '' || isNaN(Number(v)) ? null : Number(v));
 const dsRound = (v, d = 2) => (v == null ? null : Math.round(v * 10 ** d) / 10 ** d);
@@ -5085,7 +5112,7 @@ function dsMd(date) {
 
 // AF since the previous reading vs the AF the flow implies. Returns the row's
 // numbers plus any flags (text).
-function dsTotalizerCheck(cur, prev) {
+function dsTotalizerCheck(cur, prev, cfg) {
   const out = { af_since: null, expected_af: null, hours: null, prev_at: null, flags: [] };
   if (cur.totalizer == null || !prev || prev.totalizer == null) return out;
   out.prev_at = prev.ts;
@@ -5095,13 +5122,13 @@ function dsTotalizerCheck(cur, prev) {
     out.flags.push(`Totalizer went backwards (${prev.totalizer.toFixed(2)} → ${cur.totalizer.toFixed(2)} AF)`);
     return out;
   }
-  if (!(out.hours > 0) || out.hours > DS_TOTALIZER_MAX_DAYS * 24) return out;
+  if (!(out.hours > 0) || out.hours > cfg.totalizer_max_days * 24) return out;
   const flows = [prev.cfs, cur.cfs].filter(v => v != null);
   if (!flows.length) return out;
   const cfs = flows.reduce((a, b) => a + b, 0) / flows.length;
   out.expected_af = cfs * out.hours / 12.1;
   const diff = out.af_since - out.expected_af;
-  if (Math.abs(diff) > DS_TOTALIZER_MIN_AF && Math.abs(diff) > out.expected_af * DS_TOTALIZER_TOL) {
+  if (Math.abs(diff) > cfg.totalizer_min_af && Math.abs(diff) > out.expected_af * cfg.totalizer_tol_pct / 100) {
     out.flags.push(diff > 0
       ? `Totalizer higher than flow suggests: ${out.af_since.toFixed(2)} AF vs ~${out.expected_af.toFixed(2)} AF expected`
       : `Totalizer lower than flow suggests: ${out.af_since.toFixed(2)} AF vs ~${out.expected_af.toFixed(2)} AF expected`);
@@ -5109,7 +5136,7 @@ function dsTotalizerCheck(cur, prev) {
   return out;
 }
 
-async function dsCanal(day) {
+async function dsCanal(day, cfg) {
   const { rows } = await pool.query(`
     SELECT r.reading_id, r.structure_id, cs.structure_name,
            to_char(r.reading_date, 'YYYY-MM-DD') AS d, r.reading_time::text AS t,
@@ -5136,7 +5163,7 @@ async function dsCanal(day) {
   return rows.map(r => {
     const cur = { ts: dsTs(r.d, r.t), cfs: dsNum(r.cfs), totalizer: dsNum(r.totalizer) };
     const prev = r.ptotal != null ? { ts: dsTs(r.pd, r.pt), cfs: dsNum(r.pcfs), totalizer: dsNum(r.ptotal) } : null;
-    const chk = dsTotalizerCheck(cur, prev);
+    const chk = dsTotalizerCheck(cur, prev, cfg);
     return {
       key: `canal:${r.reading_id}`, reading_id: r.reading_id, structure_id: r.structure_id,
       name: r.structure_name, time: r.t ? r.t.slice(0, 5) : '', cfs: cur.cfs, totalizer: cur.totalizer,
@@ -5147,7 +5174,7 @@ async function dsCanal(day) {
   });
 }
 
-async function dsWells(day) {
+async function dsWells(day, cfg) {
   const { rows } = await pool.query(`
     SELECT r.reading_id, r.well_id, w.common_name, w.area,
            to_char(r.reading_date, 'YYYY-MM-DD') AS d, r.reading_time::text AS t, r.on_off,
@@ -5170,7 +5197,7 @@ async function dsWells(day) {
   return rows.map(r => {
     const cur = { ts: dsTs(r.d, r.t), cfs: dsNum(r.cfs), totalizer: dsNum(r.totalizer) };
     const prev = r.ptotal != null ? { ts: dsTs(r.pd, r.pt), cfs: dsNum(r.pcfs), totalizer: dsNum(r.ptotal) } : null;
-    const chk = dsTotalizerCheck(cur, prev);
+    const chk = dsTotalizerCheck(cur, prev, cfg);
     return {
       key: `well:${r.reading_id}`, reading_id: r.reading_id, well_id: r.well_id,
       name: r.common_name, area: r.area || '', time: r.t ? r.t.slice(0, 5) : '', on_off: r.on_off || '',
@@ -5181,7 +5208,7 @@ async function dsWells(day) {
   });
 }
 
-async function dsGauges(day) {
+async function dsGauges(day, cfg) {
   const { rows } = await pool.query(`
     SELECT g.reading_id, g.pond_id, g.outlet_id,
            COALESCE(p.name, o.name) AS name, COALESCE(pl.name, ol.name) AS location,
@@ -5209,7 +5236,7 @@ async function dsGauges(day) {
     const change = level != null && prevLevel != null ? level - prevLevel : null;
     const flags = [];
     if (level != null && max != null && level > max) flags.push(`Above max gauge (${level.toFixed(2)} > ${max.toFixed(2)} ft)`);
-    if (change != null && Math.abs(change) > DS_GAUGE_JUMP_FT)
+    if (change != null && Math.abs(change) > cfg.gauge_jump_ft)
       flags.push(`Changed ${change > 0 ? '+' : ''}${change.toFixed(2)} ft since ${dsMd(r.pd)}`);
     return {
       key: `gauge:${r.reading_id}`, reading_id: r.reading_id, name: r.name || '?', location: r.location || '',
@@ -5230,7 +5257,7 @@ async function dsLinks() {
 // Ordered CFS (that day's water order) vs the CFS read that day at the canal
 // structures each order line is linked to (latest reading of the day per
 // structure, summed). Lines are linked in the report (supervisors).
-async function dsWaterOrder(day, canal) {
+async function dsWaterOrder(day, canal, cfg) {
   const { rows: [order] } = await pool.query(
     `SELECT order_id FROM water_orders WHERE order_date = $1`, [day]);
   const links = await dsLinks();
@@ -5262,7 +5289,7 @@ async function dsWaterOrder(day, canal) {
         if ((ordered || 0) > 0) flags.push('Ordered but not read today');
       } else {
         const diff = actual - (ordered || 0);
-        if (Math.abs(diff) > Math.max(DS_ORDER_TOL_CFS, Math.abs(ordered || 0) * DS_ORDER_TOL_PCT))
+        if (Math.abs(diff) > Math.max(cfg.order_tol_cfs, Math.abs(ordered || 0) * cfg.order_tol_pct / 100))
           flags.push(`Read ${actual.toFixed(1)} cfs vs ${(ordered || 0).toFixed(1)} ordered (${diff > 0 ? '+' : ''}${diff.toFixed(1)})`);
       }
       lines.push({
@@ -5305,14 +5332,17 @@ async function dsPlants(day) {
   return out;
 }
 
-async function buildDailySummary(day) {
-  const canal  = await dsCanal(day);
-  const gauges = await dsGauges(day);
-  const wells  = await dsWells(day);
-  const order  = await dsWaterOrder(day, canal);
-  const plants = await dsPlants(day);
+// opts.plants = false skips the pumping plant section (the monthly summary
+// works those out once for the whole month).
+async function buildDailySummary(day, opts = {}) {
+  const cfg    = opts.cfg || await dsSettings();
+  const canal  = await dsCanal(day, cfg);
+  const gauges = await dsGauges(day, cfg);
+  const wells  = await dsWells(day, cfg);
+  const order  = await dsWaterOrder(day, canal, cfg);
+  const plants = opts.plants === false ? [] : await dsPlants(day);
   const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
-  return { day, built_at: now, canal, gauges, wells, order, plants };
+  return { day, built_at: now, settings: cfg, canal, gauges, wells, order, plants };
 }
 
 // Pacific "now" (the pool runs in America/Los_Angeles)
@@ -5333,7 +5363,7 @@ async function dailySummaryTick() {
   _dsTicking = true;
   try {
     const { today, yesterday, hhmm } = await dsNow();
-    if (hhmm >= DS_SNAPSHOT_TIME) {
+    if (hhmm >= (await dsSettings()).snapshot_time) {
       const { rows } = await pool.query('SELECT 1 FROM daily_summaries WHERE day = $1 AND snapshot IS NOT NULL', [today]);
       if (!rows.length) {
         const data = await buildDailySummary(today);
@@ -5379,8 +5409,10 @@ function dsStable(v) {
   if (v && typeof v === 'object') return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${dsStable(v[k])}`).join(',')}}`;
   return JSON.stringify(v ?? null);
 }
-function dsDiff(base, cur) {
-  const strip = r => dsStable(Object.fromEntries(Object.entries(r).filter(([k]) => !DS_DERIVED.includes(k))));
+// withDerived: also count figures worked out from other readings (used to tell
+// whether a finished day's numbers still match the database).
+function dsDiff(base, cur, withDerived = false) {
+  const strip = r => dsStable(withDerived ? r : Object.fromEntries(Object.entries(r).filter(([k]) => !DS_DERIVED.includes(k))));
   const before = new Map(dsRows(base).map(r => [r.key, strip(r)]));
   const marks = {}, removed = [];
   for (const r of dsRows(cur)) {
@@ -5401,31 +5433,89 @@ async function dailySummaryView(day) {
   const { today, hhmm } = await dsNow();
   if (day > today) return { error: 'That day has not happened yet' };
   const { rows: [row] } = await pool.query(
-    `SELECT snapshot, final, snapshot_at, final_at FROM daily_summaries WHERE day = $1`, [day]);
+    `SELECT snapshot, final, snapshot_at, final_at, refreshes FROM daily_summaries WHERE day = $1`, [day]);
+  const cfg = await dsSettings();
   let data, state;
   if (row?.final) { data = row.final; state = 'final'; }
   else {
-    data = await buildDailySummary(day);
-    state = day === today ? (hhmm < DS_SNAPSHOT_TIME ? 'preview' : 'open') : 'live';
+    data = await buildDailySummary(day, { cfg });
+    state = day === today ? (hhmm < cfg.snapshot_time ? 'preview' : 'open') : 'live';
   }
   // Copies saved before lines were limited to the day's order still list every
   // linked line — show only lines with an ordered CFS
   if (data.order?.lines) data = { ...data, order: { ...data.order, lines: data.order.lines.filter(l => l.ordered != null) } };
   const diff = row?.snapshot ? dsDiff(row.snapshot, data) : { marks: {}, removed: [] };
-  // After the day is final, note if readings have been edited since
+  // After the day is final: how many rows no longer match the database
+  // (readings edited, or anything they're worked out from). Refresh fixes it.
   let changed_since_final = 0;
-  if (state === 'final') {
-    const live = await buildDailySummary(day);
-    const d = dsDiff(data, live);
-    changed_since_final = Object.keys(d.marks).filter(k => !k.startsWith('order:') && !k.startsWith('plant:')).length + d.removed.length;
-  }
+  if (state === 'final') changed_since_final = await dsChangedSince(day, data, cfg);
   const flagCount = dsRows(data).reduce((n, r) => n + (r.flags ? r.flags.length : 0), 0);
   return {
-    ...data, state, flag_count: flagCount,
+    ...data, settings: data.settings || DS_DEFAULTS, state, flag_count: flagCount,
     snapshot_at: row?.snapshot_at || null, final_at: row?.final_at || null,
     marks: diff.marks, removed: diff.removed, changed_since_final,
+    refreshes: Array.isArray(row?.refreshes) ? row.refreshes : [],
   };
 }
+
+// Rows of a saved copy that differ from a fresh build (built with the copy's
+// own limits, so a settings change alone doesn't count).
+async function dsChangedSince(day, saved, cfg) {
+  const live = await buildDailySummary(day, { cfg: saved.settings ? { ...DS_DEFAULTS, ...saved.settings } : cfg });
+  const strip = d => ({ ...d, order: { ...d.order, lines: (d.order?.lines || []).filter(l => l.ordered != null) } });
+  const d = dsDiff(strip(saved), strip(live), true);
+  return Object.keys(d.marks).length + d.removed.length;
+}
+
+// Supervisors: rebuild a finished day from the current database (after
+// readings were corrected) and log it in the report — who, when, how many rows.
+app.post('/api/reports/daily-summary/refresh', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const day = dsDayParam(req.body || {});
+  if (!day) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+  try {
+    const { rows: [row] } = await pool.query('SELECT final FROM daily_summaries WHERE day = $1', [day]);
+    if (!row?.final) return res.status(400).json({ error: 'Only a finished day can be refreshed — this day already shows the current readings' });
+    const cfg = await dsSettings();
+    const changes = await dsChangedSince(day, row.final, cfg);
+    const fresh = await buildDailySummary(day, { cfg });
+    const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
+    const entry = { at: now, by: req.user.full_name || req.user.username, changes };
+    await pool.query(
+      `UPDATE daily_summaries SET final = $2, refreshes = COALESCE(refreshes, '[]'::jsonb) || $3::jsonb WHERE day = $1`,
+      [day, JSON.stringify(fresh), JSON.stringify([entry])]);
+    res.json({ ok: true, ...entry });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Summary Settings (Settings → Admin): the limits the Summary report flags at.
+const DS_LABELS = {
+  totalizer_tol_pct: 'Totalizer % off', totalizer_min_af: 'Totalizer AF off', totalizer_max_days: 'Totalizer days back',
+  gauge_jump_ft: 'Staff gauge change', order_tol_cfs: 'Water order cfs off', order_tol_pct: 'Water order % off',
+};
+app.get('/api/settings/summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  try { res.json({ settings: await dsSettings(), defaults: DS_DEFAULTS, limits: DS_LIMITS }); }
+  catch (err) { handleErr(res, err); }
+});
+app.put('/api/settings/summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const b = req.body || {};
+  const clean = {};
+  for (const [k, [lo, hi]] of Object.entries(DS_LIMITS)) {
+    const v = Number(b[k]);
+    if (b[k] == null || b[k] === '' || !Number.isFinite(v) || v < lo || v > hi)
+      return res.status(400).json({ error: `${DS_LABELS[k]} must be between ${lo} and ${hi}` });
+    clean[k] = v;
+  }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(b.snapshot_time || '')))
+    return res.status(400).json({ error: 'Save time must be HH:MM' });
+  clean.snapshot_time = b.snapshot_time;
+  try {
+    await pool.query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [DS_SETTINGS_KEY, JSON.stringify(clean)]);
+    res.json({ ok: true, settings: clean });
+  } catch (err) { handleErr(res, err); }
+});
 
 function dsDayParam(q) {
   const day = String(q.date || '');
@@ -5507,6 +5597,7 @@ app.get('/api/reports/daily-summary/export', async (req, res) => {
       [`Daily Summary — ${day}`],
       [{ final: 'Final', open: 'Open (updates until midnight)', preview: 'Preview (report is saved at 3:30 PM)', live: 'Built from current data' }[v.state] || v.state],
       [`Canal readings: ${v.canal.length}`, `Staff gauges: ${v.gauges.length}`, `Well readings: ${v.wells.length}`],
+      ...v.refreshes.map(r => [`Numbers changed — report refreshed ${r.at.replace('T', ' ').slice(0, 16)} by ${r.by} (${r.changes} row${r.changes === 1 ? '' : 's'} changed)`]),
       [],
       ['Flagged', 'Check'], ...(flags.length ? flags : [['None', '']]),
       ...(v.removed.length ? [[], ['Removed after 3:30', v.removed.join('; ')]] : []),
@@ -5530,6 +5621,189 @@ app.get('/api/reports/daily-summary/export', async (req, res) => {
     const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="DailySummary_${day}.xlsx"`);
+    res.send(buf);
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Monthly Summary ──────────────────────────────────────────────────────────
+// Summary report → Monthly tab: every flag of the month (from each day's
+// finished copy where there is one, so refreshed days count as refreshed, else
+// built from the readings), monthly totals — AF per canal turnout (Canal
+// Monthly's midnight-to-midnight math), AF per well, pump hours per plant — and
+// each staff gauge's low / high / last level and days above its max.
+async function buildMonthlySummary(month) {
+  const range = canalMonthRange(month);           // start = last day of previous month
+  if (!range) return { error: 'month must be YYYY-MM' };
+  const first = `${range.month}-01`;
+  const { today } = await dsNow();
+  if (first > today) return { error: 'That month has not started yet' };
+  const last = range.end;                          // month end, or today if sooner
+  const cfg = await dsSettings();
+  const dayMs = 86400000;
+  const days = [];
+  for (let d = first; d <= last; d = ppIso(ppMs(d + 'T00:00:00') + dayMs).slice(0, 10)) days.push(d);
+
+  // Flags, day by day
+  const { rows: saved } = await pool.query(
+    `SELECT to_char(day, 'YYYY-MM-DD') AS day, final FROM daily_summaries WHERE day BETWEEN $1 AND $2 AND final IS NOT NULL`,
+    [first, last]);
+  const finals = new Map(saved.map(r => [r.day, r.final]));
+  const flags = [];
+  for (const day of days) {
+    const d = finals.get(day) || await buildDailySummary(day, { cfg, plants: false });
+    const add = (sec, rows) => (rows || []).forEach(r => (r.flags || []).forEach(text =>
+      flags.push({ day, sec, name: r.name || r.label, time: r.time || '', text })));
+    add('canal', d.canal); add('gauges', d.gauges); add('wells', d.wells);
+    add('order', (d.order?.lines || []).filter(l => l.ordered != null));
+  }
+
+  // Canal turnouts: AF for the month (only structures read in or around the month)
+  const { rows: sids } = await pool.query(
+    `SELECT DISTINCT structure_id FROM readings_canal WHERE reading_date BETWEEN $1 AND $2`, [first, range.monthEnd]);
+  const canal = sids.length ? (await buildCanalMonthly(range, sids.map(r => r.structure_id))).map(s => {
+    const days = s.rows.filter(r => !r.start && r.af != null).length;
+    // No midnight worked out yet (e.g. only read once so far): blank, not 0
+    return { key: `canal:${s.structure_id}`, name: s.structure_name, af: days ? s.totals.af : null, days, pending: s.pending };
+  }) : [];
+
+  // Wells: totalizer change over the month, straight line between readings
+  const ws = ppMs(`${first}T00:00:00`), we = Math.min(ppMs(`${range.monthEnd}T00:00:00`) + dayMs, ppMs(`${last}T00:00:00`) + dayMs);
+  const { rows: wpts } = await pool.query(`
+    WITH ids AS (SELECT DISTINCT well_id FROM readings_well WHERE reading_date BETWEEN $1 AND $2 AND totalizer IS NOT NULL)
+    SELECT w.well_id, w.common_name, w.area,
+           to_char(r.reading_date + COALESCE(r.reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS') AS ts, r.totalizer
+    FROM ids JOIN wells w ON w.well_id = ids.well_id
+    JOIN readings_well r ON r.well_id = ids.well_id AND r.totalizer IS NOT NULL
+    WHERE r.reading_date BETWEEN ($1::date - 62) AND ($2::date + 62)
+    ORDER BY w.area NULLS LAST, w.common_name, ts`, [first, range.monthEnd]);
+  const byWell = new Map();
+  for (const r of wpts) {
+    if (!byWell.has(r.well_id)) byWell.set(r.well_id, { name: r.common_name, area: r.area || '', pts: [] });
+    const pts = byWell.get(r.well_id).pts, t = ppMs(r.ts), v = Number(r.totalizer);
+    if (pts.length && pts[pts.length - 1].t === t) pts[pts.length - 1].v = v; else pts.push({ t, v });
+  }
+  const wells = [...byWell.entries()].map(([id, w]) => {
+    const u = ppUsage(w.pts, ws, we, 'AF');
+    return { key: `well:${id}`, name: w.name, area: w.area, af: dsRound(u.total),
+             start_est: u.start_est, end_est: u.end_est,
+             readings: w.pts.filter(p => p.t >= ws && p.t < we).length };
+  });
+
+  // Pumping plants: pump hours for the month, and their meter checks
+  const plants = [];
+  const { rows: sites } = await pool.query(`
+    SELECT DISTINCT s.site_id::text AS site_id, s.site_name::text AS site_name
+    FROM pump_positions pp JOIN sites s ON s.site_id::text = pp.site_id::text
+    WHERE COALESCE(s.site_name, '') !~* 'service.?truck'`);
+  for (const s of sites) {
+    try {
+      const r = await buildPumpingPlantReport({ siteId: s.site_id }, { range: 'month', month: range.month });
+      if (!r || r.error || r.notFound) continue;
+      const name = String(s.site_name).replace('Site', 'Plant');
+      if (r.pump_hours_total == null && !r.equipment.some(e => e.readings)) continue;   // not read this month
+      plants.push({ key: `plant:${s.site_id}`, name, pump_hours: dsRound(r.pump_hours_total, 1),
+                    pumps: r.equipment.filter(e => e.type === 'pump').length });
+      r.equipment.forEach(e => e.issues.filter(i => i.kind !== 'stale').forEach(i =>
+        flags.push({ day: (i.at || '').slice(0, 10) || first, sec: 'plants', name: `${name} · ${e.label}`, time: '', text: i.text })));
+    } catch (err) { console.error('Monthly summary plant', s.site_id, err.message); }
+  }
+  plants.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  // Staff gauges: low / high / last, days above max
+  const { rows: g } = await pool.query(`
+    SELECT COALESCE('pond:' || g.pond_id, 'outlet:' || g.outlet_id) AS key,
+           COALESCE(p.name, o.name) AS name, COALESCE(pl.name, ol.name) AS location,
+           COALESCE(p.max_gauge, o.max_gauge) AS max_gauge,
+           MIN(g.level_ft) AS low, MAX(g.level_ft) AS high, COUNT(*) AS readings,
+           COUNT(DISTINCT g.reading_date) FILTER (WHERE g.level_ft > COALESCE(p.max_gauge, o.max_gauge)) AS days_over,
+           (ARRAY_AGG(g.level_ft ORDER BY g.reading_date DESC, g.reading_time DESC NULLS LAST, g.reading_id DESC))[1] AS last,
+           to_char(MAX(g.reading_date), 'YYYY-MM-DD') AS last_date,
+           MIN(COALESCE(pl.sort_order, ol.sort_order)) AS lsort, MIN(COALESCE(p.sort_order, o.sort_order)) AS psort
+    FROM readings_staff_gauge g
+    LEFT JOIN ponds p           ON p.pond_id = g.pond_id
+    LEFT JOIN pond_locations pl ON pl.location_id = p.location_id
+    LEFT JOIN river_outlets o   ON o.outlet_id = g.outlet_id
+    LEFT JOIN pond_locations ol ON ol.location_id = o.location_id
+    WHERE g.reading_date BETWEEN $1 AND $2
+    GROUP BY 1, 2, 3, 4
+    ORDER BY lsort NULLS LAST, psort NULLS LAST, name`, [first, last]);
+  const gauges = g.map(r => ({
+    key: `gauge:${r.key}`, name: r.name || '?', location: r.location || '', max_gauge: dsNum(r.max_gauge),
+    low: dsNum(r.low), high: dsNum(r.high), last: dsNum(r.last), last_date: r.last_date,
+    readings: Number(r.readings), days_over: Number(r.days_over),
+  }));
+
+  const SEC_ORDER = ['canal', 'gauges', 'wells', 'order', 'plants'];
+  flags.sort((a, b) => a.day.localeCompare(b.day) || SEC_ORDER.indexOf(a.sec) - SEC_ORDER.indexOf(b.sec)
+    || a.time.localeCompare(b.time));
+  // Most-flagged names first, for spotting a meter that keeps acting up
+  const counts = new Map();
+  flags.forEach(f => {
+    const k = `${f.sec}|${f.name}`;
+    const c = counts.get(k) || { sec: f.sec, name: f.name, days: new Set() };
+    c.days.add(f.day); counts.set(k, c);
+  });
+  const repeat = [...counts.values()].filter(c => c.days.size > 1)
+    .map(c => ({ sec: c.sec, name: c.name, days: c.days.size })).sort((a, b) => b.days - a.days).slice(0, 10);
+
+  return { month: range.month, first, last, through_today: last < range.monthEnd, settings: cfg,
+           flags, repeat, canal, wells, plants, gauges };
+}
+
+function dsMonthParam(q) {
+  const m = String(q.month || '');
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(m) ? m : null;
+}
+
+app.get('/api/reports/monthly-summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const month = dsMonthParam(req.query);
+  if (!month) return res.status(400).json({ error: 'month must be YYYY-MM' });
+  try {
+    const r = await buildMonthlySummary(month);
+    if (r.error) return res.status(400).json({ error: r.error });
+    res.json(r);
+  } catch (err) { handleErr(res, err); }
+});
+
+app.get('/api/reports/monthly-summary/export', async (req, res) => {
+  const { token } = req.query;
+  if (token) {
+    const t = downloadTokens.get(token);
+    if (!t || Date.now() > t.expires) return res.status(401).json({ error: 'Invalid or expired token' });
+    downloadTokens.delete(token);
+  } else {
+    const sessionUser = getSession(req.cookies?.fo_session);
+    if (!sessionUser) return res.status(401).json({ error: 'Unauthorized' });
+    if (!SUPERVISOR_ROLES.includes(sessionUser.role)) return res.status(403).json({ error: 'Forbidden' });
+  }
+  const month = dsMonthParam(req.query);
+  if (!month) return res.status(400).json({ error: 'month must be YYYY-MM' });
+  try {
+    const m = await buildMonthlySummary(month);
+    if (m.error) return res.status(400).json({ error: m.error });
+    const n = x => (x == null ? '' : x);
+    const SEC = { canal: 'Canal', gauges: 'Staff Gauge', wells: 'Well', order: 'Water Order', plants: 'Pumping Plant' };
+    const wb = XLSX.utils.book_new();
+    const add = (name, aoa, cols) => {
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = cols.map(w => ({ wch: w }));
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    add('Flags', [[`Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`], [],
+      ['Most flagged', 'Days'], ...(m.repeat.length ? m.repeat.map(r => [`${SEC[r.sec]} · ${r.name}`, r.days]) : [['None', '']]), [],
+      ['Date', 'Section', 'Name', 'Time', 'Check'],
+      ...m.flags.map(f => [f.day, SEC[f.sec], f.name, f.time, f.text])], [14, 14, 36, 7, 80]);
+    add('Canal AF', [['Turnout / turn-in', 'AF (month)', 'Days with AF', 'Days pending'],
+      ...m.canal.map(r => [r.name, n(r.af), r.days, r.pending])], [34, 12, 12, 12]);
+    add('Wells AF', [['Well', 'Area', 'AF (month)', 'Readings', 'Estimated ends'],
+      ...m.wells.map(r => [r.name, r.area, n(r.af), r.readings, [r.start_est && 'start', r.end_est && 'end'].filter(Boolean).join(', ')])], [20, 12, 12, 10, 14]);
+    add('Pump Hours', [['Plant', 'Pump hours (month)', 'Pumps'], ...m.plants.map(r => [r.name, n(r.pump_hours), r.pumps])], [18, 18, 8]);
+    add('Staff Gauges', [['Location', 'Pond / Outlet', 'Low', 'High', 'Last', 'Last read', 'Max', 'Days above max', 'Readings'],
+      ...m.gauges.map(r => [r.location, r.name, n(r.low), n(r.high), n(r.last), r.last_date, n(r.max_gauge), r.days_over, r.readings])],
+      [18, 26, 8, 8, 8, 12, 8, 14, 10]);
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="MonthlySummary_${m.month}.xlsx"`);
     res.send(buf);
   } catch (err) { handleErr(res, err); }
 });

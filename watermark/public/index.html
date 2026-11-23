@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.55</div>
+      <div class="login-version">v 3.56</div>
     </div>
   </div>
 </div>
@@ -1658,7 +1658,7 @@
         <div class="dash-icon-wrap">
           <span class="app-icon" style="width:28px;height:28px;-webkit-mask-image:url(/marv-site/icons/icon-reports.svg);mask-image:url(/marv-site/icons/icon-reports.svg)"></span>
         </div>
-        <div class="dash-label">Daily Summary</div>
+        <div class="dash-label">Summary</div>
       </div>
       <div class="dash-tile" data-report-cat="vehicles">
         <div class="dash-icon-wrap">
@@ -1825,16 +1825,30 @@
 
     <!-- Pumping Plant panel: usage from the pump hour, compressor hour, PG&E and
          power monitor meters, laid out like the SCADA dashboard -->
-    <!-- Daily Summary: one day's readings with anything odd flagged (see buildDailySummary in server.js) -->
+    <!-- Summary: Daily tab = one day's readings with anything odd flagged (buildDailySummary in
+         server.js); Monthly tab = the month's flags, totals and staff gauge ranges (buildMonthlySummary) -->
     <div id="report-panel-daily" class="maint-panel hidden">
       <div class="report-toolbar">
+        <div class="seg-group" id="ds-mode-seg">
+          <button class="seg-btn active" data-val="daily">Daily</button>
+          <button class="seg-btn" data-val="monthly">Monthly</button>
+        </div>
+      </div>
+      <div class="report-toolbar" id="ds-daily-bar">
         <button class="btn btn-secondary btn-sm" id="ds-prev" title="Previous day" aria-label="Previous day">&#8592;</button>
         <input type="date" id="ds-date" class="ctrl-input ctrl-input-sm">
         <button class="btn btn-secondary btn-sm" id="ds-next" title="Next day" aria-label="Next day">&#8594;</button>
         <button class="btn btn-secondary btn-sm" id="ds-today">Today</button>
         <button class="btn btn-secondary btn-sm" id="ds-export-btn" style="margin-left:auto"><span class="app-icon" style="width:14px;height:14px;-webkit-mask-image:url(/marv-site/icons/icon-download.svg);mask-image:url(/marv-site/icons/icon-download.svg)"></span> Export</button>
       </div>
+      <div class="report-toolbar hidden" id="ms-bar">
+        <button class="btn btn-secondary btn-sm" id="ms-prev" title="Previous month" aria-label="Previous month">&#8592;</button>
+        <input type="month" id="ms-month" class="ctrl-input ctrl-input-sm">
+        <button class="btn btn-secondary btn-sm" id="ms-next" title="Next month" aria-label="Next month">&#8594;</button>
+        <button class="btn btn-secondary btn-sm" id="ms-export-btn" style="margin-left:auto"><span class="app-icon" style="width:14px;height:14px;-webkit-mask-image:url(/marv-site/icons/icon-download.svg);mask-image:url(/marv-site/icons/icon-download.svg)"></span> Export</button>
+      </div>
       <div id="ds-output"><div class="placeholder-msg">Loading…</div></div>
+      <div id="ms-output" class="hidden"><div class="placeholder-msg">Loading…</div></div>
     </div>
 
     <div id="report-panel-pp" class="maint-panel hidden">
@@ -2039,6 +2053,9 @@
         <button class="settings-menu-row" data-panel="time-off">
           <span>Time Off Settings</span><span class="settings-chevron">›</span>
         </button>
+        <button class="settings-menu-row" data-panel="summary">
+          <span>Summary Settings</span><span class="settings-chevron">›</span>
+        </button>
         <button class="settings-menu-row" data-panel="bugreports">
           <span>Bug Reports</span><span class="settings-chevron">›</span>
         </button>
@@ -2179,6 +2196,41 @@
       </div>
     </div>
 
+    <!-- Summary Settings panel: the limits Reports → Summary flags readings at -->
+    <div id="settings-panel-summary" class="settings-panel hidden">
+      <div class="settings-section">
+        <p style="font-size:0.85rem;color:var(--text-dim);margin:0 0 12px">
+          What Reports &rarr; Summary flags as out of the ordinary. Changes apply to days
+          built from now on; finished days keep the limits they were built with until refreshed.
+        </p>
+        <div class="settings-card settings-pad" id="sum-settings-form">
+          <div class="sum-set-head">Totalizer (canal turnouts &amp; wells)</div>
+          <div class="sum-set-row"><label for="sum-totalizer_tol_pct">Flag when off from what the CFS implies by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_tol_pct" class="ctrl-input ctrl-input-sm" step="1" inputmode="decimal"><span class="sum-unit">%</span></span></div>
+          <div class="sum-set-row"><label for="sum-totalizer_min_af">…and by at least</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_min_af" class="ctrl-input ctrl-input-sm" step="0.1" inputmode="decimal"><span class="sum-unit">AF</span></span></div>
+          <div class="sum-set-row"><label for="sum-totalizer_max_days">Only check when the last reading is within</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_max_days" class="ctrl-input ctrl-input-sm" step="1" inputmode="numeric"><span class="sum-unit">days</span></span></div>
+          <div class="sum-set-head">Staff gauges</div>
+          <div class="sum-set-row"><label for="sum-gauge_jump_ft">Flag a change from the last reading of more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-gauge_jump_ft" class="ctrl-input ctrl-input-sm" step="0.1" inputmode="decimal"><span class="sum-unit">ft</span></span></div>
+          <div class="sum-set-head">Water order vs read</div>
+          <div class="sum-set-row"><label for="sum-order_tol_cfs">Flag when read CFS is off from ordered by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-order_tol_cfs" class="ctrl-input ctrl-input-sm" step="0.5" inputmode="decimal"><span class="sum-unit">cfs</span></span></div>
+          <div class="sum-set-row"><label for="sum-order_tol_pct">…and by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-order_tol_pct" class="ctrl-input ctrl-input-sm" step="1" inputmode="decimal"><span class="sum-unit">%</span></span></div>
+          <div class="sum-set-head">Daily copy</div>
+          <div class="sum-set-row"><label for="sum-snapshot_time">Save the day's report at</label>
+            <span class="sum-set-in"><input type="time" id="sum-snapshot_time" class="ctrl-input ctrl-input-sm"><span class="sum-unit"></span></span></div>
+        </div>
+        <div id="sum-settings-msg" class="placeholder-msg hidden"></div>
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <button class="btn btn-secondary" id="sum-settings-defaults-btn" style="flex:1">Use Defaults</button>
+          <button class="btn btn-save" id="sum-settings-save-btn" style="flex:2">Save</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Water Orders panel -->
     <div id="settings-panel-water-orders" class="settings-panel hidden">
       <div class="settings-section">
@@ -2231,7 +2283,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.55</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.56</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>

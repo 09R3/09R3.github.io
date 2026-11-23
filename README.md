@@ -95,15 +95,20 @@ issues, PM grids, piezometers, canal readings (daily, and monthly per turnout
 like the CVC turnout sheets), pond levels, well readings and pumping plant meter
 usage.
 
-**Daily Summary** (Reports → Daily Summary, supervisor level) is one page per
-day: canal readings, staff gauges, well readings, water order vs what was read,
+**Summary** (Reports → Summary, supervisor level) has a **Daily** and a
+**Monthly** tab. The Daily tab is one page per day: canal readings, staff gauges, well readings, water order vs what was read,
 and pump hours per plant, with anything out of the ordinary listed at the top.
 
-- The server saves the day's report at **3:30 PM** and a **final** copy just
-  after midnight (`daily_summaries`; a one-minute timer in `server.js`). Until
-  midnight the report shows the latest readings with anything added or changed
-  after 3:30 marked, and readings deleted after 3:30 listed. A final day notes
-  if readings were edited after it was finalized.
+- The server saves the day's report at **3:30 PM** (adjustable) and a
+  **final** copy just after midnight (`daily_summaries`; a one-minute timer in
+  `server.js`). Until midnight the report shows the latest readings with
+  anything added or changed after 3:30 marked, and readings deleted after 3:30
+  listed.
+- A final day notes if readings on it were edited in the database since. A
+  supervisor can then tap **Refresh Numbers** to rebuild it from the database
+  as it is now; each refresh is logged in the report (and its exports) as
+  "Numbers changed — report refreshed {date} by {name} ({n} rows changed)"
+  (`daily_summaries.refreshes`).
 - Totalizer check (canal turnouts and wells): AF since the previous reading vs
   what the CFS implies (average of the two readings' CFS × hours ÷ 12.1).
   Flagged if it went backwards, or is off by more than 25% and 1 AF. No
@@ -118,8 +123,25 @@ and pump hours per plant, with anything out of the ordinary listed at the top.
   ordered CFS; flagged beyond max(5 cfs, 10%).
 - Pumping plants: pump hours that day and the Pumping Plant report's meter
   checks (backwards, over 24 h/day, unusually high).
-- Thresholds are the `DS_*` constants at the top of the Daily Summary section
-  in `server.js`. Export: CSV / Excel (one sheet per section) / PDF (one page).
+- The limits above and the save time are set in **Settings → Admin → Summary
+  Settings** (`app_settings` `summary_settings`; defaults are `DS_DEFAULTS` in
+  `server.js`). Each day's copy keeps the limits it was built with, so changing
+  a limit doesn't rewrite finished days until they're refreshed. Export: CSV /
+  Excel (one sheet per section) / PDF (one page).
+
+The **Monthly** tab covers a month (up to today for the current one):
+
+- Every flag of the month, grouped by day — from each day's final copy
+  (refreshed copies included), or built from the readings for days not
+  finished yet — plus the plants' pump meter checks for the month, and a list
+  of anything flagged on more than one day.
+- Monthly totals: AF per canal turnout / turn-in (midnight to midnight, same
+  math as Canal Monthly), AF per well (totalizer change, estimated between
+  readings at the ends) and pump hours per plant.
+- Staff gauge ranges: low, high and last level per pond / outlet, and how many
+  days it read above its max gauge.
+- Export: CSV / Excel (Flags, Canal AF, Wells AF, Pump Hours, Staff Gauges) /
+  PDF.
 
 **Pumping Plant report** (Reports → Pumping Plant) shows what each plant's
 meters used over a range — pump hours, air compressor hours, PG&E kWh and power
