@@ -1402,6 +1402,54 @@ async function woImportPdf(file) {
   out.innerHTML = bits.join('<br>');
 }
 
+// "No Changes": fill the form with the most recent saved order before the
+// selected date (normally yesterday's). CFS and comments carry over; time of
+// change is cleared, since nothing changes today. Nothing is saved — the
+// supervisor reviews and presses Save, as with the PDF import.
+async function woFillNoChanges() {
+  const out = el('wo-import-result');
+  const date = el('wo-date').value;
+  el('wo-error').classList.add('hidden');
+  if (!date) return showToast('Pick a date first.', 'error');
+  const rows = [...document.querySelectorAll('#wo-settings-body .wo-edit-row:not(.wo-edit-computed)')];
+  if (!rows.length) return;
+  const btn = el('wo-nochange-btn');
+  btn.disabled = true;
+  let prev;
+  try {
+    prev = await api('GET', `/api/water-orders/previous?date=${encodeURIComponent(date)}`);
+  } catch (err) {
+    out.className = 'wo-import-result wo-import-bad';
+    out.textContent = /No earlier/.test(err.message || '') ? 'No earlier water order found to copy.' : 'Failed to load.';
+    return;
+  } finally { btn.disabled = false; }
+  const typed = rows.some(r => r.querySelector('.wo-in-cfs').value.trim() !== '');
+  if (typed && !confirm(`Replace what's in the form for ${fmtDate(date)} with the ${fmtDate(prev.source_date)} order?`)) return;
+
+  const byKey = new Map([...prev.inflow, ...prev.outflow].filter(l => !l.computed)
+    .map(l => [`${prev.inflow.includes(l) ? 'inflow' : 'outflow'}:${l.key}`, l]));
+  let filled = 0;
+  rows.forEach(r => {
+    const cfsEl = r.querySelector('.wo-in-cfs');
+    const l = byKey.get(`${cfsEl.dataset.section}:${cfsEl.dataset.key}`);
+    cfsEl.value = l?.cfs == null ? '' : String(l.cfs);
+    r.querySelector('.wo-in-time').value = '';
+    r.querySelector('.wo-in-comments').value = l?.comments || '';
+    r.classList.toggle('wo-row-imported', l?.cfs != null);
+    if (l?.cfs != null) filled++;
+  });
+  recalcWaterOrderTotals();
+
+  // Yesterday is the usual case; say so plainly when the copy is older.
+  const [y, m, d] = date.split('-').map(Number);
+  const dayBefore = new Date(y, m - 1, d - 1);
+  const isYesterday = prev.source_date === `${dayBefore.getFullYear()}-${String(dayBefore.getMonth() + 1).padStart(2, '0')}-${String(dayBefore.getDate()).padStart(2, '0')}`;
+  out.className = 'wo-import-result ' + (isYesterday ? 'wo-import-ok' : 'wo-import-warn');
+  out.innerHTML = `Filled ${filled} line${filled === 1 ? '' : 's'} from the ${escHtml(fmtDate(prev.source_date))} order`
+    + (isYesterday ? '.' : ` — the most recent one before ${escHtml(fmtDate(date))}.`)
+    + '<br>Time of change was cleared. Check the values, then press Save Water Order.';
+}
+
 function initWaterOrdersPanel() {
   const dateInput = el('wo-date');
   if (!dateInput.value) dateInput.value = pacificToday();
@@ -1410,6 +1458,7 @@ function initWaterOrdersPanel() {
   el('wo-date-next').onclick = () => woStepDate(1);
 
   el('wo-pdf-btn').onclick = openWoPdfModal;
+  el('wo-nochange-btn').onclick = woFillNoChanges;
   el('wo-today-btn').onclick = () => {
     dateInput.value = pacificToday();
     loadWaterOrderForm(dateInput.value);

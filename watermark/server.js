@@ -8272,6 +8272,19 @@ app.get('/api/water-orders', requireAuth, async (req, res) => {
   } catch (err) { handleErr(res, err); }
 });
 
+// The most recent saved order before a date (normally the day before), for the
+// entry form's "No Changes" button. Read-only; nothing is saved here.
+app.get('/api/water-orders/previous', requireAuth, async (req, res) => {
+  const date = String(req.query.date || '');
+  if (!isValidIsoDate(date)) return res.status(400).json({ error: 'Invalid date' });
+  try {
+    const { rows: [r] } = await pool.query(
+      `SELECT to_char(MAX(order_date), 'YYYY-MM-DD') AS d FROM water_orders WHERE order_date < $1`, [date]);
+    if (!r?.d) return res.status(404).json({ error: 'No earlier water order found' });
+    res.json({ ...(await buildWaterOrder(r.d)), source_date: r.d });
+  } catch (err) { handleErr(res, err); }
+});
+
 // ── Water order PDF import ───────────────────────────────────────────────────
 // Reads a printed CVC Water Order sheet and maps its rows back onto the line
 // definitions above. Never saves — it returns values for the entry form to

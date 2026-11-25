@@ -283,6 +283,13 @@ any label it could not place. If the PDF's date differs from the selected date,
 the date is switched to the PDF's. Lines absent from the sheet are cleared, and
 the Wells line is skipped since it is derived.
 
+**No Changes** (next to Import from PDF) fills the form for the selected date
+with the most recent saved order before it — normally the day before — for days
+the order doesn't change. CFS and comments carry over; time of change is
+cleared. If the copy is older than the day before, the banner says which date it
+came from. Like the import it never saves; check the values and press Save
+(`GET /api/water-orders/previous?date=`).
+
 Both the order view and the entry form group their lines under a **Pool** heading
 wherever the reach changes, mirroring the left margin of the order sheet, and the
 Wells line shows its per-pool split beneath the total.
