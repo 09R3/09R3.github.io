@@ -1602,6 +1602,78 @@ app.get('/api/pp-site-data', requireAuth, async (req, res) => {
 });
 
 // ── Pumping Plant — Batch Save ────────────────────────────────────────────────
+// Checked before a Pumping Plant save (the screen asks "Save Anyway / Edit
+// Readings" if anything comes back). Same checks as the Pumping Plant report:
+//  - went backwards from the reading before (or above the reading after, when
+//    entered for an earlier time)
+//  - an hour meter gained more hours than have passed since the last reading
+//  - a kWh meter far above anything it has used recently: more than
+//    PP_CHECK_KWH_FACTOR × its highest use per day over its last ~40 readings
+//    (needs 4+ reading periods). Against the highest, not the typical, so a
+//    plant starting up after sitting idle isn't flagged — a slipped digit is.
+// Read-only. Table/column names come from PP_METERS, never the request.
+const PP_CHECK_KWH_FACTOR = 3;
+app.post('/api/readings/pumping-plant/check', requireAuth, async (req, res) => {
+  const { reading_date, reading_time } = req.body || {};
+  const list = Array.isArray(req.body?.readings) ? req.body.readings.slice(0, 200) : [];
+  if (!isValidIsoDate(String(reading_date || '')) || !/^\d{2}:\d{2}/.test(String(reading_time || '')))
+    return res.status(400).json({ error: 'Date and time are required' });
+  const ts = `${reading_date}T${String(reading_time).slice(0, 5)}:00`;
+  const t = ppMs(ts);
+  const when = ms => { const x = ppIso(ms); return `${+x.slice(5, 7)}/${+x.slice(8, 10)} ${x.slice(11, 16)}`; };
+  const fmt = (v, unit) => Number(v).toLocaleString('en-US', { maximumFractionDigits: unit === 'kWh' ? 0 : 1 });
+  const issues = [];
+  try {
+    for (const r of list) {
+      const m = PP_METERS[r?.type];
+      const v = Number(r?.value);
+      if (!m || r.id == null || !Number.isFinite(v)) continue;
+      const { rows } = await pool.query(`
+        (SELECT to_char(reading_date + COALESCE(reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS') AS ts, ${m.col} AS v
+           FROM ${m.table} WHERE ${m.fk}::text = $1::text AND ${m.col} IS NOT NULL
+             AND (reading_date + COALESCE(reading_time, TIME '00:00')) < $2::timestamp
+           ORDER BY reading_date DESC, reading_time DESC NULLS LAST LIMIT 40)
+        UNION ALL
+        (SELECT to_char(reading_date + COALESCE(reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS'), ${m.col}
+           FROM ${m.table} WHERE ${m.fk}::text = $1::text AND ${m.col} IS NOT NULL
+             AND (reading_date + COALESCE(reading_time, TIME '00:00')) > $2::timestamp
+           ORDER BY reading_date, reading_time NULLS LAST LIMIT 1)`, [String(r.id), ts.replace('T', ' ')]);
+      const pts = rows.map(x => ({ t: ppMs(x.ts), v: Number(x.v) })).sort((a, b) => a.t - b.t);
+      const before = pts.filter(p => p.t < t), after = pts.find(p => p.t > t);
+      const prev = before[before.length - 1];
+      const out = [];
+      if (prev && v < prev.v - 1e-6) {
+        out.push(`Went backwards: ${fmt(v, m.unit)} is lower than the last reading, ${fmt(prev.v, m.unit)} ${m.unit} on ${when(prev.t)}.`);
+      } else if (after && v > after.v + 1e-6) {
+        out.push(`Higher than the next reading after it, ${fmt(after.v, m.unit)} ${m.unit} on ${when(after.t)}.`);
+      } else if (prev && t - prev.t >= PP_RATE_MIN_GAP_MS) {
+        const gained = v - prev.v, hours = (t - prev.t) / 3600000, rate = gained / (hours / 24);
+        if (m.unit === 'hrs' && gained > hours + 0.5) {
+          out.push(`Up ${fmt(gained, 'hrs')} hrs, but only ${fmt(hours, 'hrs')} hours have passed since the last reading (${fmt(prev.v, 'hrs')} on ${when(prev.t)}).`);
+        } else if (m.unit === 'kWh') {
+          // Highest use per day over the meter's own recent periods
+          const kept = [];
+          for (const p of before) {
+            if (kept.length && p.t - kept[kept.length - 1].t < PP_RATE_MIN_GAP_MS) { kept[kept.length - 1] = p; continue; }
+            kept.push(p);
+          }
+          const rates = [];
+          for (let i = 1; i < kept.length; i++) {
+            const d = (kept[i].t - kept[i - 1].t) / 86400000, x = (kept[i].v - kept[i - 1].v) / d;
+            if (x > 0) rates.push(x);
+          }
+          const most = rates.length >= 4 ? Math.max(...rates) : null;
+          if (most && rate > PP_CHECK_KWH_FACTOR * most && gained > 100) {
+            out.push(`Up ${fmt(gained, 'kWh')} kWh since the last reading (${fmt(prev.v, 'kWh')}) — about ${fmt(rate, 'kWh')} kWh/day, more than ${PP_CHECK_KWH_FACTOR}× the most it has used in a day recently (${fmt(most, 'kWh')} kWh/day).`);
+          }
+        }
+      }
+      out.forEach(text => issues.push({ type: r.type, id: String(r.id), text }));
+    }
+    res.json({ issues });
+  } catch (err) { handleErr(res, err); }
+});
+
 app.post('/api/readings/pumping-plant', requireAuth, async (req, res) => {
   const {
     reading_date, reading_time,

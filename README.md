@@ -66,6 +66,29 @@ and well runs (DWR, KCWA piezometers, and the Kern Fan purge program with its
 EC/pH meter calibration logs). Each item expands to a form, saves individually,
 and shows status at a glance plus history and notes.
 
+**Pumping plant save check** — before a plant section saves, the server checks
+each reading against that meter's history
+(`POST /api/readings/pumping-plant/check`, read-only):
+
+- It went backwards from the reading before it. When the entry is for an
+  earlier time, it is also checked against the reading after it.
+- An hour meter (pumps, air compressors) gained more hours than have passed
+  since its last reading.
+- A kWh meter jumped more than 3× the most it has used in a day over its
+  recent readings (`PP_CHECK_KWH_FACTOR`; needs 4+ reading periods, and at
+  least 100 kWh). It compares against the most, not the usual, so a plant
+  starting up after sitting idle isn't flagged; a slipped digit is.
+
+If anything is flagged, a popup lists it with **Edit Readings** and **Save
+Anyway**:
+
+- **Edit Readings** saves nothing. It highlights each flagged row with the
+  message under it and puts the cursor on the first one. The flag clears as
+  soon as that reading is changed; then press Save again.
+- If nothing is flagged, the section saves exactly as before.
+- Offline, or if the check doesn't answer within 8 s, the screen falls back
+  to comparing with the Prev column (went backwards only).
+
 **Maintenance** — vehicle, equipment and building maintenance records, well /
 building / equipment / canal / dirt-work issue tracking, PM records and
 checklists, and equipment swaps. Records carry status (open → in progress →

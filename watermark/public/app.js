@@ -2202,7 +2202,24 @@ async function savePPReadings(section, saveBtn, status, name) {
     return;
   }
 
+  // Anything that went backwards or is way off: ask before saving. Nothing
+  // flagged saves straight through, as before.
   saveBtn.disabled = true;
+  saveBtn.textContent = 'Checking…';
+  ppClearFlags(section);
+  const toCheck = [
+    ...pump_readings.map(r => ({ type: 'pump', id: String(r.position_id), value: r.hour_reading })),
+    ...compressor_readings.map(r => ({ type: 'compressor', id: String(r.compressor_id), value: r.hour_reading })),
+    ...pge_readings.map(r => ({ type: 'pge', id: String(r.pge_meter_id), value: r.kwh_reading })),
+    ...monitor_readings.map(r => ({ type: 'monitor', id: String(r.monitor_id), value: r.kwh_reading })),
+  ];
+  const issues = await ppCheckReadings(section, readingDate, readingTime, toCheck);
+  if (issues.length && await ppAskAboutIssues(section, issues, name) === 'edit') {
+    saveBtn.disabled = false;
+    saveBtn.textContent = saveBtn.dataset.label;
+    return;
+  }
+
   saveBtn.textContent = 'Saving…';
   status.textContent = '';
   status.className = 'save-status';
@@ -2270,6 +2287,80 @@ async function savePPReadings(section, saveBtn, status, name) {
     saveBtn.disabled = false;
     saveBtn.textContent = saveBtn.dataset.label;
   }
+}
+
+// ── Pumping Plant save check ──
+// The server compares each reading with the meter's history (went backwards,
+// more hours than have passed, a kWh jump far beyond anything recent). If it
+// can't be reached (offline, slow), fall back to the one check the screen can
+// make on its own: lower than the Prev column.
+async function ppCheckReadings(section, date, time, readings) {
+  try {
+    const r = await Promise.race([
+      api('POST', '/api/readings/pumping-plant/check', { reading_date: date, reading_time: time, readings }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000)),
+    ]);
+    return r.issues || [];
+  } catch {
+    const out = [];
+    readings.forEach(x => {
+      const row = section.querySelector(`.reading-row[data-type="${x.type}"][data-id="${CSS.escape(x.id)}"]`);
+      const prev = parseFloat(row?.querySelector('.rr-prev')?.value);
+      if (Number.isFinite(prev) && x.value < prev - 1e-6) {
+        out.push({ type: x.type, id: x.id, text: `Went backwards: ${x.value} is lower than the last reading, ${prev}.` });
+      }
+    });
+    return out;
+  }
+}
+
+const ppRowFor = (section, i) => section.querySelector(`.reading-row[data-type="${i.type}"][data-id="${CSS.escape(String(i.id))}"]`);
+const ppRowLabel = row => row?.querySelector('.rr-label')?.getAttribute('title') || 'Reading';
+
+function ppClearFlags(section) {
+  section.querySelectorAll('.reading-row.rr-flagged').forEach(r => r.classList.remove('rr-flagged'));
+  section.querySelectorAll('.rr-flag-msg').forEach(m => m.remove());
+}
+
+// Resolves 'save' (Save Anyway) or 'edit' (Edit Readings). On edit the flagged
+// rows are highlighted with the message under each and the first one focused;
+// the flag clears as soon as that reading is changed.
+function ppAskAboutIssues(section, issues, name) {
+  const modal = el('pp-check-modal');
+  const n = new Set(issues.map(i => `${i.type}:${i.id}`)).size;
+  el('pp-check-intro').textContent = `${n} ${name} reading${n === 1 ? ' looks' : 's look'} out of the ordinary:`;
+  el('pp-check-list').innerHTML = issues.map(i =>
+    `<li><strong>${escHtml(ppRowLabel(ppRowFor(section, i)))}</strong> — ${escHtml(i.text)}</li>`).join('');
+  modal.classList.remove('hidden');
+  return new Promise(resolve => {
+    const done = choice => {
+      modal.classList.add('hidden');
+      el('pp-check-edit').onclick = el('pp-check-save').onclick = null;
+      if (choice === 'edit') {
+        let first = null;
+        issues.forEach(i => {
+          const row = ppRowFor(section, i);
+          if (!row) return;
+          row.classList.add('rr-flagged');
+          const msg = document.createElement('div');
+          msg.className = 'rr-flag-msg';
+          msg.textContent = `⚠ ${i.text}`;
+          row.appendChild(msg);
+          const input = row.querySelector('.rr-current');
+          input.addEventListener('input', () => {
+            row.classList.remove('rr-flagged');
+            row.querySelectorAll('.rr-flag-msg').forEach(m => m.remove());
+          }, { once: true });
+          first = first || input;
+        });
+        section.classList.remove('collapsed');
+        if (first) { first.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => first.focus(), 300); }
+      }
+      resolve(choice);
+    };
+    el('pp-check-edit').onclick = () => done('edit');
+    el('pp-check-save').onclick = () => done('save');
+  });
 }
 
 /* ── Wells ───────────────────────────────────────────────────────────────── */
