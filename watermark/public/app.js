@@ -14164,7 +14164,9 @@ function canalMonthlyNoteHtml(data, canEdit) {
     <strong>Adjusted Midnight Reading</strong> is the meter at the midnight that ends each day, read off a
     straight line between the readings either side, so AF / Day is the water used that day, midnight to
     midnight. CFS / Day is AF / Day &divide; 1.9835.
-    The first row (${escHtml(fmtDate(data.start))}) is the starting point and is not in the totals.
+    The first row (${escHtml(fmtDate(data.start))}) is the starting point and the last row of a finished
+    month is the 1st of the next month, for reference; neither is in the totals. The line under Total is
+    the meter at 0000 on the 1st and at 2400 on the last day, and the AF between them.
     Greyed rows had no reading. <span class="cm-est">&asymp;</span> marks a day the meter moved with no
     reading; &mdash; means waiting for the next reading.
     ${canEdit ? 'Tap an Observed Reading to correct it.' : ''}
@@ -14175,11 +14177,18 @@ function canalMonthlyNoteHtml(data, canEdit) {
 function canalMonthlyRowNote(r) {
   return [
     r.start ? 'Starting point (not in totals)' : '',
+    r.next ? 'Next month (not in totals)' : '',
     r.corrected ? `Reading corrected from ${r.observed_original ?? 'blank'}` : '',
     r.estimated ? 'Estimated: meter moved with no reading' : '',
     !r.start && r.pending ? 'Waiting for the next reading' : '',
     r.notes,
   ].filter(Boolean).join(' - ');
+}
+
+// "0000 11/1 – 2400 11/30". Mirrors canalMonthlySpanLabel() in server.js.
+function canalMonthlySpanLabel(span) {
+  const md = d => (d ? `${+d.slice(5, 7)}/${+d.slice(8, 10)}` : '?');
+  return `0000 ${md(span?.from)} – 2400 ${md(span?.to)}`;
 }
 
 function canalMonthlyCardHtml(s, data, canEdit) {
@@ -14196,7 +14205,7 @@ function canalMonthlyCardHtml(s, data, canEdit) {
       ? '<span class="cm-pending" title="Waiting for the next reading">&mdash;</span>'
       : cmReading(r.midnight);
     const est = r.estimated ? '<span class="cm-est" title="The meter moved on a day with no reading">&asymp;</span>' : '';
-    const cls = [r.carried ? 'cm-carried' : '', r.start ? 'cm-start' : ''].filter(Boolean).join(' ');
+    const cls = [r.carried ? 'cm-carried' : '', r.start ? 'cm-start' : '', r.next ? 'cm-next' : ''].filter(Boolean).join(' ');
     return `<tr${cls ? ` class="${cls}"` : ''}>
       <td>${escHtml(fmtDate(r.date))}</td>
       <td>${escHtml(r.time || '')}</td>
@@ -14225,6 +14234,14 @@ function canalMonthlyCardHtml(s, data, canEdit) {
           <td class="report-num">${cmFixed(s.totals.cfs)}</td>
           <td class="report-num">${cmFixed(s.totals.af)}</td>
           <td colspan="2"></td>
+        </tr>
+        <tr class="canal-month-span">
+          <td colspan="2">${escHtml(canalMonthlySpanLabel(s.span))}</td>
+          <td class="report-num">${cmFixed(s.span?.start_value) || '&mdash;'}</td>
+          <td class="report-num">${cmFixed(s.span?.end_value) || '&mdash;'}</td>
+          <td></td>
+          <td class="report-num">${s.span?.af == null ? '&mdash;' : cmFixed(s.span.af)}</td>
+          <td colspan="2" class="cm-note">Meter at 0000 on the 1st &rarr; 2400 on the last day</td>
         </tr></tfoot>
       </table>
     </div>` : '<div class="placeholder-msg">No readings found.</div>'}
@@ -14364,6 +14381,8 @@ function canalMonthlyCsv(data) {
       cmFixed(r.cfs), cmFixed(r.af), cmReading(r.flow), canalMonthlyRowNote(r),
     ].map(csvEsc).join(',')));
     lines.push(['', '', '', 'Total', cmFixed(s.totals.cfs), cmFixed(s.totals.af), '', ''].join(','));
+    lines.push([canalMonthlySpanLabel(s.span), '', cmFixed(s.span?.start_value), cmFixed(s.span?.end_value), '',
+      cmFixed(s.span?.af), '', 'Meter at 0000 on the 1st to 2400 on the last day'].map(csvEsc).join(','));
   });
   return lines.join('\r\n');
 }
@@ -14396,7 +14415,7 @@ function buildCanalMonthlyPdfHtml(data) {
   const foot = `<div class="cmp-foot">
     <div>Adjusted Midnight Reading: the meter at the midnight that ends each day, from the readings either side.</div>
     <div>AF / Day: water used that day, midnight to midnight. CFS / Day = AF / Day &divide; 1.9835.</div>
-    <div>First row (${escHtml(fmtDate(data.start))}): starting point, not in the totals. Grey: no reading.
+    <div>First row (${escHtml(fmtDate(data.start))}) and the 1st of next month at the bottom: not in the totals. Grey: no reading.
       Underlined: reading corrected by a supervisor. &asymp;: meter moved with no reading. &mdash;: waiting for the next reading.</div>
   </div>`;
   return data.structures.map((s, i) => `
@@ -14410,7 +14429,7 @@ function buildCanalMonthlyPdfHtml(data) {
         <th class="num">CFS / Day</th><th class="num">AF / Day</th><th class="num">Flow Rate</th><th>Note</th>
       </tr></thead>
       <tbody>${s.rows.map(r => `
-        <tr class="${[r.carried ? 'carried' : '', r.start ? 'start' : ''].join(' ').trim()}">
+        <tr class="${[r.carried ? 'carried' : '', r.start || r.next ? 'start' : ''].join(' ').trim()}">
           <td>${escHtml(fmtDate(r.date))}</td>
           <td>${escHtml(r.time || '')}</td>
           <td class="num${r.corrected ? ' override' : ''}">${cmReading(r.observed)}</td>
@@ -14418,7 +14437,7 @@ function buildCanalMonthlyPdfHtml(data) {
           <td class="num">${r.estimated ? '&asymp;' : ''}${cmFixed(r.cfs)}</td>
           <td class="num">${r.estimated ? '&asymp;' : ''}${cmFixed(r.af)}</td>
           <td class="num">${cmReading(r.flow)}</td>
-          <td class="note">${escHtml(canalMonthlyRowNote({ ...r, start: false }) || '')}</td>
+          <td class="note">${escHtml(canalMonthlyRowNote({ ...r, start: false, next: false }) || (r.next ? 'Next month' : ''))}</td>
         </tr>`).join('')}
       </tbody>
       <tfoot><tr>
@@ -14426,6 +14445,14 @@ function buildCanalMonthlyPdfHtml(data) {
         <td class="num">${cmFixed(s.totals.cfs)}</td>
         <td class="num">${cmFixed(s.totals.af)}</td>
         <td colspan="2"></td>
+      </tr>
+      <tr>
+        <td colspan="2">${escHtml(canalMonthlySpanLabel(s.span))}</td>
+        <td class="num">${cmFixed(s.span?.start_value)}</td>
+        <td class="num">${cmFixed(s.span?.end_value)}</td>
+        <td></td>
+        <td class="num">${cmFixed(s.span?.af)}</td>
+        <td colspan="2" class="note">Meter 0000 on the 1st to 2400 on the last day</td>
       </tr></tfoot>
     </table>`).join('');
 }

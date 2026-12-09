@@ -555,7 +555,8 @@ CVC turnout sheets: pick a month and tick any number of turnouts (All / None
 buttons; the selection is remembered on that device).
 
 One row per day, from the last day of the previous month (the starting point)
-to the end of the month — or to today for the current month. The report answers
+to the end of the month — or to today for the current month. A finished month
+also shows the 1st of the next month at the bottom, for reference. The report answers
 how much water went through each turnout **midnight to midnight**:
 
 | Column | Source |
@@ -585,7 +586,13 @@ how much water went through each turnout **midnight to midnight**:
 - **After the last reading:** held flat if the last flow entered was 0; otherwise
   the midnight shows — until the next reading comes in (and the month's total
   notes how many days are waiting).
-- **Totals** sum CFS / Day and AF / Day **without the starting row**.
+- **Totals** sum CFS / Day and AF / Day for the month's own days only, **without
+  the starting row or the next month's 1st**.
+- **0000 on the 1st – 2400 on the last day:** the line under Total shows the
+  meter at midnight starting the month (the starting row's midnight) and at
+  midnight ending the last day (each worked out from the readings either side),
+  and the AF between them. It normally equals the AF total; it differs only by
+  rounding, or when a day in the month is still waiting on a reading.
 - **Correcting:** supervisors, admins and water planners tap an Observed Reading
   to correct a mis-keyed meter reading. The correction is stored in
   `readings_canal.adjusted_af`, the operator's entry is kept (and shown in the

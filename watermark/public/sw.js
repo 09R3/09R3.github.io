@@ -1,4 +1,4 @@
-const CACHE = 'watermark-v3.59';
+const CACHE = 'watermark-v3.60';
 const SHELL = ['/', '/app.js', '/scada.js', '/style.css', '/manifest.json',
   '/vendor/chart.umd.js', '/vendor/chartjs-adapter-date-fns.bundle.min.js', '/vendor/turf.min.js'];
 

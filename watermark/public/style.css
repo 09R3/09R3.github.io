@@ -1499,7 +1499,9 @@ input[type="date"].ctrl-input { min-height: 44px; }
 .canal-month-table td.cm-note { white-space: normal; min-width: 160px; color: var(--text-dim); font-size: 0.8rem; }
 /* Repeated (no reading that day) rows recede; the starting row is the baseline. */
 .canal-month-table tr.cm-carried td { color: var(--text-dim); }
-.canal-month-table tr.cm-start td { font-style: italic; background: var(--surface2); }
+.canal-month-table tr.cm-start td,
+.canal-month-table tr.cm-next td { font-style: italic; background: var(--surface2); }
+.canal-month-table tfoot tr.canal-month-span td { border-top: 1px solid var(--border); font-weight: 600; }
 .canal-month-table tfoot td {
   font-weight: 700; border-top: 2px solid var(--border); border-bottom: none;
 }

@@ -5746,7 +5746,7 @@ async function buildMonthlySummary(month) {
   const { rows: sids } = await pool.query(
     `SELECT DISTINCT structure_id FROM readings_canal WHERE reading_date BETWEEN $1 AND $2`, [first, range.monthEnd]);
   const canal = sids.length ? (await buildCanalMonthly(range, sids.map(r => r.structure_id))).map(s => {
-    const days = s.rows.filter(r => !r.start && r.af != null).length;
+    const days = s.rows.filter(r => !r.start && !r.next && r.af != null).length;
     // No midnight worked out yet (e.g. only read once so far): blank, not 0
     return { key: `canal:${s.structure_id}`, name: s.structure_name, af: days ? s.totals.af : null, days, pending: s.pending };
   }) : [];
@@ -5953,19 +5953,25 @@ async function buildCanalMonthly(range, ids) {
   `, [ids]);
   if (range.end < range.start) {
     return structs.map(s => ({ structure_id: s.structure_id, structure_name: s.structure_name,
-                               rows: [], totals: { af: 0, cfs: 0 }, pending: 0 }));
+                               rows: [], totals: { af: 0, cfs: 0 }, pending: 0,
+                               span: { from: `${range.month}-01`, to: null, start_value: null, end_value: null, af: null } }));
   }
 
   const dayMs = 86400000;
   const nextDay = d => ppIso(ppMs(d + 'T00:00:00') + dayMs).slice(0, 10);
   const days = [];
   for (let d = range.start; d <= range.end; d = nextDay(d)) days.push(d);
+  // A finished month also shows the 1st of the next month at the bottom, for
+  // reference (the reading taken that day is what the month's last midnight is
+  // worked out from). Like the starting row, it is not in the totals.
+  const nextFirst = nextDay(range.monthEnd);
+  if (range.end === range.monthEnd && nextFirst <= todayString()) days.push(nextFirst);
   // Midnights needed: the one opening the starting row through the one closing
   // the last row. Readings are fetched from the last one at or before the first
   // midnight to the first one at or after the last, so every midnight in between
   // has a reading on each side when one exists.
   const openTs  = `${range.start}T00:00:00`;
-  const closeTs = `${nextDay(range.end)}T00:00:00`;
+  const closeTs = `${nextDay(days[days.length - 1])}T00:00:00`;
   const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
   const nowMs = ppMs(now);
 
@@ -6080,7 +6086,7 @@ async function buildCanalMonthly(range, ids) {
       const midnight = M(close), prior = M(open);
       const af = midnight != null && prior != null ? midnight - prior : null;
       return {
-        date, start: i === 0,
+        date, start: i === 0, next: date > range.monthEnd,
         carried: !dayReadings.length,
         reading_id: dayReading ? dayReading.reading_id : null,
         time: dayReading ? dayReading.t : null,
@@ -6099,7 +6105,8 @@ async function buildCanalMonthly(range, ids) {
         notes: [...new Set(dayReadings.map(r => (r.notes || '').trim()).filter(Boolean))].join('; '),
       };
     });
-    const counted = rows.filter(r => !r.start && r.af != null);
+    const inMonth = rows.filter(r => !r.start && !r.next);
+    const counted = inMonth.filter(r => r.af != null);
     const totals = {
       af:  Number(counted.reduce((t, r) => t + r.af, 0).toFixed(2)),
       cfs: Number(counted.reduce((t, r) => t + r.cfs, 0).toFixed(2)),
@@ -6109,8 +6116,17 @@ async function buildCanalMonthly(range, ids) {
       if (r.af  != null) r.af  = Number(r.af.toFixed(2));
       if (r.cfs != null) r.cfs = Number(r.cfs.toFixed(2));
     }
-    return { structure_id: s.structure_id, structure_name: s.structure_name, rows, totals,
-             pending: rows.filter(r => !r.start && r.af == null && r.pending).length };
+    // The meter at 0000 on the 1st (the starting row's midnight) and at 2400 on
+    // the month's last day (or the last day so far), and the change between.
+    const lastRow = inMonth[inMonth.length - 1];
+    const span = {
+      from: `${range.month}-01`, to: lastRow ? lastRow.date : null,
+      start_value: rows[0]?.midnight ?? null, end_value: lastRow?.midnight ?? null,
+    };
+    span.af = span.start_value != null && span.end_value != null
+      ? Number((span.end_value - span.start_value).toFixed(2)) : null;
+    return { structure_id: s.structure_id, structure_name: s.structure_name, rows, totals, span,
+             pending: inMonth.filter(r => r.af == null && r.pending).length };
   });
 }
 
@@ -6290,11 +6306,19 @@ app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVIS
 function canalMonthlyRowNote(r) {
   return [
     r.start ? 'Starting point (not in totals)' : '',
+    r.next ? 'Next month (not in totals)' : '',
     r.corrected ? `Reading corrected from ${r.observed_original ?? 'blank'}` : '',
     r.estimated ? 'Estimated: meter moved with no reading' : '',
     !r.start && r.pending ? 'Waiting for the next reading' : '',
     r.notes,
   ].filter(Boolean).join(' - ');
+}
+
+// "0000 11/1 – 2400 11/30" for the meter-to-meter line under the totals.
+// Mirrored by canalMonthlySpanLabel() in app.js.
+function canalMonthlySpanLabel(span) {
+  const md = d => (d ? `${+d.slice(5, 7)}/${+d.slice(8, 10)}` : '?');
+  return `0000 ${md(span.from)} – 2400 ${md(span.to)}`;
 }
 
 // Excel: one sheet per turnout / turn-in, laid out like the monthly sheets.
@@ -6334,6 +6358,8 @@ app.get('/api/reports/canal/monthly/export', async (req, res) => {
           r.cfs ?? '', r.af ?? '', r.flow ?? '', canalMonthlyRowNote(r),
         ]),
         ['', '', '', 'Total', s.totals.cfs, s.totals.af, '', ''],
+        [canalMonthlySpanLabel(s.span), '', s.span.start_value ?? '', s.span.end_value ?? '', '', s.span.af ?? '',
+         '', 'Meter at 0000 on the 1st to 2400 on the last day'],
       ];
       const ws = XLSX.utils.aoa_to_sheet(data);
       ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 7 } }];
@@ -6341,7 +6367,8 @@ app.get('/api/reports/canal/monthly/export', async (req, res) => {
                      { wch: 11 }, { wch: 11 }, { wch: 10 }, { wch: 48 }];
       // Two decimals for the computed columns, as on the sheets.
       for (let r = 2; r < data.length; r++) {
-        for (const c of [3, 4, 5]) {
+        // The last row (0000 – 2400 span) has its start meter in column 2.
+        for (const c of r === data.length - 1 ? [2, 3, 5] : [3, 4, 5]) {
           const cell = ws[XLSX.utils.encode_cell({ r, c })];
           if (cell && cell.t === 'n') cell.z = '0.00';
         }
