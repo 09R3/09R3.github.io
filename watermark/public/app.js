@@ -12866,6 +12866,13 @@ el('screen-reports').addEventListener('click', e => {
 // the server (buildDailySummary); the server saves a copy at 3:30 PM and a final
 // one after midnight, and marks what was added or changed after 3:30.
 let dsDay = null, lastDailySummary = null, _dsSeq = 0;
+// "Hide flags" switch (both tabs): drops the flag warnings — the "to check"
+// list, the ⚠ lines and highlights, the Check columns — from the screen and
+// from every export (CSV, Excel, PDF). The readings themselves always show.
+// Remembered on this device.
+let dsHideFlags = false;
+try { dsHideFlags = localStorage.getItem('wm.ds.hideFlags') === '1'; } catch (_) { /* storage blocked */ }
+const dsFlagsNote = () => (dsHideFlags ? ' · flags hidden' : '');
 const dsLocalDate = d => d.toLocaleDateString('en-CA');
 // The time the day's copy is saved (Settings → Summary Settings), e.g. "3:30 PM"
 function dsSnapLabel(d, short = false) {
@@ -12961,7 +12968,7 @@ function dsTable(cols, rows, rowFn) {
   return `<div class="report-scroll"><table class="report-table ds-table">
     <thead><tr>${cols.map(c => `<th${c.num ? ' class="report-num"' : ''}>${c.label}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(r => {
-      const flagged = (r.flags || []).length > 0;
+      const flagged = !dsHideFlags && (r.flags || []).length > 0;
       return `<tr${flagged ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>` + (flagged
         ? `<tr class="ds-flag-line"><td colspan="${cols.length}">${r.flags.map(f => `&#9888; ${escHtml(f)}`).join('<br>')}</td></tr>` : '');
     }).join('')}</tbody></table></div>`;
@@ -13012,7 +13019,7 @@ function renderDailySummary(d) {
     d.plants, r => `<td>${escHtml(r.name)}</td><td class="report-num">${dsFmt(r.pump_hours, 1)}</td>
       <td class="report-num">${r.pumps_run}/${r.pumps}</td><td class="report-num">${r.readings}</td>`) : empty('pumping plant readings');
 
-  const flagBox = flags.length
+  const flagBox = dsHideFlags ? '' : flags.length
     ? `<div class="ds-flags ds-flags-warn"><div class="ds-flags-head">&#9888; ${flags.length} to check</div><ul>${flags.map(f =>
         `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul></div>`
     : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary.</div>';
@@ -13040,7 +13047,7 @@ function renderDailySummary(d) {
       <div class="report-section-title ds-sec-row">Water Order vs Read
         <button class="btn btn-secondary btn-xs" id="ds-links-btn">Link Turnouts</button></div>${order}
       <div class="report-section-title">Pumping Plants</div>${plants}
-      <div class="ds-note">${escHtml(dsLimitsText(cfg))}</div>
+      ${dsHideFlags ? '' : `<div class="ds-note">${escHtml(dsLimitsText(cfg))}</div>`}
     </div>`;
   el('ds-links-btn').addEventListener('click', openDsLinks);
   el('ds-refresh-btn')?.addEventListener('click', () => refreshDailySummary(d));
@@ -13136,7 +13143,7 @@ el('ds-links-save').addEventListener('click', async () => {
 el('ds-export-btn').addEventListener('click', () => {
   if (!lastDailySummary) return showToast('No report data to export', 'error');
   exportContext = 'daily-summary';
-  el('export-modal-subtitle').textContent = `Daily Summary — ${dsFmtDate(lastDailySummary.day)}`;
+  el('export-modal-subtitle').textContent = `Daily Summary — ${dsFmtDate(lastDailySummary.day)}${dsFlagsNote()}`;
   el('export-modal').classList.remove('hidden');
 });
 
@@ -13144,21 +13151,22 @@ function dsCsv(d) {
   const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
   const line = a => a.map(q).join(',');
   const chk = r => (r.flags || []).join('; ');
+  const C = v => (dsHideFlags ? [] : [v]);   // the Check column, left out when flags are hidden
   const snap = dsSnapLabel(d, true);
   const mark = r => ({ added: `Added after ${snap}`, changed: `Changed after ${snap}` }[d.marks?.[r.key]] || '');
   const out = [line([`Daily Summary — ${d.day}`]), line([dsStateLine(d)]), ...dsRefreshLines(d).map(t => line([t])), '',
-    line(['Flagged']), ...dsAllFlags(d).map(f => line([`${DS_SECTION_NAMES[f.sec]} · ${f.name} ${f.time}`.trim(), f.text])), '',
-    line(['Canal Readings']), line(['Structure', 'Time', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Entered by', 'Notes', 'Check', `After ${snap}`]),
-    ...d.canal.map(r => line([r.name, r.time, r.cfs, r.totalizer, r.af_since, r.expected_af, r.entered_by, r.notes, chk(r), mark(r)])), '',
-    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Time', 'Level ft', 'Previous', 'Change', 'Max', 'Entered by', 'Check', `After ${snap}`]),
-    ...d.gauges.map(r => line([r.location, r.name, r.time, r.level, r.prev_level, r.change, r.max_gauge, r.entered_by, chk(r), mark(r)])), '',
-    line(['Wells']), line(['Well', 'Time', 'On/Off', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Check', `After ${snap}`]),
-    ...d.wells.map(r => line([r.name, r.time, r.on_off, r.cfs, r.totalizer, r.af_since, r.expected_af, chk(r), mark(r)])), '',
-    line(['Water Order vs Read']), line(['Line', 'Section', 'Ordered CFS', 'Read CFS', 'Diff', 'Check']),
-    ...(d.order?.lines || []).map(r => line([r.label, r.section, r.ordered, r.linked ? r.actual : 'not linked', r.diff, chk(r)])), '',
-    line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps run', 'Readings', 'Check']),
-    ...d.plants.map(r => line([r.name, r.pump_hours, `${r.pumps_run}/${r.pumps}`, r.readings, chk(r)])), '',
-    line([dsLimitsText(d.settings || {})]),
+    ...(dsHideFlags ? [] : [line(['Flagged']), ...dsAllFlags(d).map(f => line([`${DS_SECTION_NAMES[f.sec]} · ${f.name} ${f.time}`.trim(), f.text])), '']),
+    line(['Canal Readings']), line(['Structure', 'Time', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Entered by', 'Notes', ...C('Check'), `After ${snap}`]),
+    ...d.canal.map(r => line([r.name, r.time, r.cfs, r.totalizer, r.af_since, r.expected_af, r.entered_by, r.notes, ...C(chk(r)), mark(r)])), '',
+    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Time', 'Level ft', 'Previous', 'Change', 'Max', 'Entered by', ...C('Check'), `After ${snap}`]),
+    ...d.gauges.map(r => line([r.location, r.name, r.time, r.level, r.prev_level, r.change, r.max_gauge, r.entered_by, ...C(chk(r)), mark(r)])), '',
+    line(['Wells']), line(['Well', 'Time', 'On/Off', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', ...C('Check'), `After ${snap}`]),
+    ...d.wells.map(r => line([r.name, r.time, r.on_off, r.cfs, r.totalizer, r.af_since, r.expected_af, ...C(chk(r)), mark(r)])), '',
+    line(['Water Order vs Read']), line(['Line', 'Section', 'Ordered CFS', 'Read CFS', 'Diff', ...C('Check')]),
+    ...(d.order?.lines || []).map(r => line([r.label, r.section, r.ordered, r.linked ? r.actual : 'not linked', r.diff, ...C(chk(r))])), '',
+    line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps run', 'Readings', ...C('Check')]),
+    ...d.plants.map(r => line([r.name, r.pump_hours, `${r.pumps_run}/${r.pumps}`, r.readings, ...C(chk(r))])), '',
+    ...(dsHideFlags ? [] : [line([dsLimitsText(d.settings || {})])]),
   ];
   return out.join('\r\n');
 }
@@ -13187,7 +13195,7 @@ function buildDailySummaryPdfHtml(d) {
   const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
   const mk = r => (d.marks?.[r.key] ? ` <span class="m">(${d.marks[r.key]} after ${dsSnapLabel(d, true)})</span>` : '');
   const tbl = (head, rows, cells) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
-    rows.map(r => `<tr${(r.flags || []).length ? ' class="f"' : ''}>${cells(r)}</tr>${(r.flags || []).length
+    rows.map(r => `<tr${!dsHideFlags && (r.flags || []).length ? ' class="f"' : ''}>${cells(r)}</tr>${!dsHideFlags && (r.flags || []).length
       ? `<tr class="fl"><td colspan="${head.length}">&#9888; ${r.flags.map(escHtml).join(' &nbsp;&#9888; ')}</td></tr>` : ''}`).join('')}</tbody></table>`
     : '<div class="note">None.</div>';
   const flags = dsAllFlags(d);
@@ -13195,9 +13203,9 @@ function buildDailySummaryPdfHtml(d) {
     <div class="ds-p-title">Daily Summary — ${escHtml(dsFmtDate(d.day))}</div>
     <div class="ds-p-sub">${escHtml(dsStateLine(d))}</div>
     ${dsRefreshLines(d).map(t => `<div class="ds-p-refresh">&#8635; ${escHtml(t)}</div>`).join('')}
-    <div class="ds-p-flags">${flags.length ? `<strong>&#9888; ${flags.length} to check</strong>${flags.map(f =>
+    ${dsHideFlags ? '' : `<div class="ds-p-flags">${flags.length ? `<strong>&#9888; ${flags.length} to check</strong>${flags.map(f =>
       `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`
-      : 'No readings out of the ordinary.'}</div>
+      : 'No readings out of the ordinary.'}</div>`}
     <div class="ds-p-h">Canal Readings (${d.canal.length})</div>
     ${tbl([['Structure'], ['Time'], ['CFS', 1], ['Totalizer AF', 1], ['AF since', 1], ['Expected', 1], ['By']], d.canal, r =>
       `<td>${escHtml(r.name)}${mk(r)}</td><td>${escHtml(r.time)}</td><td class="n">${f2(r.cfs, 1)}</td><td class="n">${f2(r.totalizer)}</td>
@@ -13218,7 +13226,7 @@ function buildDailySummaryPdfHtml(d) {
     ${tbl([['Plant'], ['Pump hours', 1], ['Pumps run', 1], ['Readings', 1]], d.plants, r =>
       `<td>${escHtml(r.name)}</td><td class="n">${f2(r.pump_hours, 1)}</td><td class="n">${r.pumps_run}/${r.pumps}</td><td class="n">${r.readings}</td>`)}
     ${(d.removed || []).length ? `<div class="note">Removed after ${dsSnapLabel(d)}: ${d.removed.map(escHtml).join(', ')}</div>` : ''}
-    <div class="note">${escHtml(dsLimitsText(d.settings || {}))}</div>`;
+    ${dsHideFlags ? '' : `<div class="note">${escHtml(dsLimitsText(d.settings || {}))}</div>`}`;
 }
 
 // ── Summary → Monthly ─────────────────────────────────────────────────────────
@@ -13240,6 +13248,13 @@ function dsSetMode(mode) {
   else loadDailySummary();
 }
 document.querySelectorAll('#ds-mode-seg .seg-btn').forEach(b => b.addEventListener('click', () => dsSetMode(b.dataset.val)));
+el('ds-hide-flags').checked = dsHideFlags;
+el('ds-hide-flags').addEventListener('change', e => {
+  dsHideFlags = e.target.checked;
+  try { localStorage.setItem('wm.ds.hideFlags', dsHideFlags ? '1' : '0'); } catch (_) { /* storage blocked */ }
+  if (lastDailySummary) renderDailySummary(lastDailySummary);
+  if (lastMonthlySummary) renderMonthlySummary(lastMonthlySummary);
+});
 
 function msShift(by) {
   const [y, m] = msMonth.split('-').map(Number);
@@ -13294,15 +13309,15 @@ function renderMonthlySummary(m) {
   const empty = what => `<div class="placeholder-msg">No ${what} found.</div>`;
   const tbl = (cols, rows, rowFn, foot) => `<div class="report-scroll"><table class="report-table ds-table">
     <thead><tr>${cols.map(c => `<th${c.num ? ' class="report-num"' : ''}>${c.label}</th>`).join('')}</tr></thead>
-    <tbody>${rows.map(r => `<tr${r._warn ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>`).join('')}</tbody>
+    <tbody>${rows.map(r => `<tr${r._warn && !dsHideFlags ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>`).join('')}</tbody>
     ${foot ? `<tfoot><tr>${foot}</tr></tfoot>` : ''}</table></div>`;
 
-  const flagsHtml = m.flags.length
+  const flagsHtml = dsHideFlags ? '' : m.flags.length
     ? `<div class="ds-flags ds-flags-warn"><div class="ds-flags-head">&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</div>
         ${msByDay(m.flags).map(([day, fs]) => `<div class="ms-flag-day">${escHtml(msFmtDay(day))}</div><ul>${fs.map(f =>
           `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul>`).join('')}</div>`
     : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary this month.</div>';
-  const repeat = m.repeat.length
+  const repeat = !dsHideFlags && m.repeat.length
     ? `<div class="report-section-title">Flagged on more than one day</div>
        <div class="ms-repeat">${m.repeat.map(r => `<span class="ms-repeat-chip">${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)}
          <strong>${r.days} days</strong></span>`).join('')}</div>` : '';
@@ -13343,8 +13358,8 @@ function renderMonthlySummary(m) {
       <div class="report-section-title">Wells — AF for the month</div>${wells}
       <div class="report-section-title">Pumping Plants — pump hours</div>${plants}
       <div class="report-section-title">Staff Gauges — range for the month</div>${gauges}
-      <div class="ds-note">Flags come from each day's finished Daily Summary (refreshed copies included), or are built from the
-        readings for days not finished yet. Canal AF is midnight to midnight, as on the Canal Monthly report; well AF is the
+      <div class="ds-note">${dsHideFlags ? '' : `Flags come from each day's finished Daily Summary (refreshed copies included), or are built from the
+        readings for days not finished yet. `}Canal AF is midnight to midnight, as on the Canal Monthly report; well AF is the
         totalizer change across the month, estimated between readings at the ends (est.).</div>
     </div>`;
 }
@@ -13352,7 +13367,7 @@ function renderMonthlySummary(m) {
 el('ms-export-btn').addEventListener('click', () => {
   if (!lastMonthlySummary) return showToast('No report data to export', 'error');
   exportContext = 'monthly-summary';
-  el('export-modal-subtitle').textContent = `Monthly Summary — ${msRange(lastMonthlySummary)}`;
+  el('export-modal-subtitle').textContent = `Monthly Summary — ${msRange(lastMonthlySummary)}${dsFlagsNote()}`;
   el('export-modal').classList.remove('hidden');
 });
 
@@ -13360,9 +13375,10 @@ function msCsv(m) {
   const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
   const line = a => a.map(q).join(',');
   return [line([`Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`]), '',
-    line(['Flagged on more than one day', 'Days']), ...m.repeat.map(r => line([`${DS_SECTION_NAMES[r.sec]} · ${r.name}`, r.days])), '',
-    line(['Flags']), line(['Date', 'Section', 'Name', 'Time', 'Check']),
-    ...m.flags.map(f => line([f.day, DS_SECTION_NAMES[f.sec], f.name, f.time, f.text])), '',
+    ...(dsHideFlags ? [] : [
+      line(['Flagged on more than one day', 'Days']), ...m.repeat.map(r => line([`${DS_SECTION_NAMES[r.sec]} · ${r.name}`, r.days])), '',
+      line(['Flags']), line(['Date', 'Section', 'Name', 'Time', 'Check']),
+      ...m.flags.map(f => line([f.day, DS_SECTION_NAMES[f.sec], f.name, f.time, f.text])), '']),
     line(['Canal Turnouts']), line(['Turnout / turn-in', 'AF', 'Days with AF', 'Days pending']),
     ...m.canal.map(r => line([r.name, r.af, r.days, r.pending])), line(['Total', msSum(m.canal, 'af').toFixed(2)]), '',
     line(['Wells']), line(['Well', 'Area', 'AF', 'Readings', 'Estimated ends']),
@@ -13376,16 +13392,16 @@ function msCsv(m) {
 function buildMonthlySummaryPdfHtml(m) {
   const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
   const tbl = (head, rows, cells, foot) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
-    rows.map(r => `<tr${r._warn ? ' class="f"' : ''}>${cells(r)}</tr>`).join('')}${foot ? `<tr>${foot}</tr>` : ''}</tbody></table>`
+    rows.map(r => `<tr${r._warn && !dsHideFlags ? ' class="f"' : ''}>${cells(r)}</tr>`).join('')}${foot ? `<tr>${foot}</tr>` : ''}</tbody></table>`
     : '<div class="note">None.</div>';
   return `
     <div class="ds-p-title">Monthly Summary — ${escHtml(msFmtMonth(m.month))}</div>
     <div class="ds-p-sub">${m.through_today ? `Through ${escHtml(msFmtDay(m.last))}` : ''}</div>
-    <div class="ds-p-flags">${m.flags.length ? `<strong>&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</strong>${
+    ${dsHideFlags ? '' : `<div class="ds-p-flags">${m.flags.length ? `<strong>&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</strong>${
       msByDay(m.flags).map(([day, fs]) => `<div class="ms-p-flag-day">${escHtml(msFmtDay(day))}</div>${fs.map(f =>
         `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`).join('')}`
-      : 'No readings out of the ordinary this month.'}</div>
-    ${m.repeat.length ? `<div class="note"><strong>Flagged on more than one day:</strong> ${m.repeat.map(r =>
+      : 'No readings out of the ordinary this month.'}</div>`}
+    ${!dsHideFlags && m.repeat.length ? `<div class="note"><strong>Flagged on more than one day:</strong> ${m.repeat.map(r =>
       `${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)} (${r.days})`).join(', ')}</div>` : ''}
     <div class="ds-p-h">Canal Turnouts — AF</div>
     ${tbl([['Turnout / turn-in'], ['AF', 1], ['Days', 1], ['Pending', 1]], m.canal, r =>
@@ -15877,7 +15893,7 @@ el('export-xlsx-btn').addEventListener('click', async () => {
     if (exportContext === 'monthly-summary') {
       if (!lastMonthlySummary) throw new Error('No report data to export');
       const { token } = await api('POST', '/api/reports/download-token', {});
-      const res = await fetch(`/api/reports/monthly-summary/export?month=${lastMonthlySummary.month}&token=${token}`);
+      const res = await fetch(`/api/reports/monthly-summary/export?month=${lastMonthlySummary.month}&token=${token}${dsHideFlags ? '&hide_flags=1' : ''}`);
       if (!res.ok) throw new Error('Export failed');
       await shareFile(await res.blob(), `MonthlySummary_${lastMonthlySummary.month}.xlsx`, 'Monthly Summary');
       return;
@@ -15885,7 +15901,7 @@ el('export-xlsx-btn').addEventListener('click', async () => {
     if (exportContext === 'daily-summary') {
       if (!lastDailySummary) throw new Error('No report data to export');
       const { token } = await api('POST', '/api/reports/download-token', {});
-      const res = await fetch(`/api/reports/daily-summary/export?date=${lastDailySummary.day}&token=${token}`);
+      const res = await fetch(`/api/reports/daily-summary/export?date=${lastDailySummary.day}&token=${token}${dsHideFlags ? '&hide_flags=1' : ''}`);
       if (!res.ok) throw new Error('Export failed');
       await shareFile(await res.blob(), `DailySummary_${lastDailySummary.day}.xlsx`, 'Daily Summary');
       return;

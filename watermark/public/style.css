@@ -4712,3 +4712,13 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 }
 .dirt-sev.sev-high { color: var(--yellow); border-color: var(--yellow); }
 .dirt-sev.sev-urgent { color: #fff; background: #c62828; border-color: #c62828; }
+
+/* ── Slider switch (checkbox) — e.g. Summary → Hide flags ── */
+.ui-switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; min-height: 44px; user-select: none; }
+.ui-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.ui-switch-track { position: relative; width: 42px; height: 24px; border-radius: 12px; background: var(--border); transition: background .15s; flex-shrink: 0; }
+.ui-switch-thumb { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s; }
+.ui-switch input:checked + .ui-switch-track { background: var(--accent); }
+.ui-switch input:checked + .ui-switch-track .ui-switch-thumb { transform: translateX(18px); }
+.ui-switch input:focus-visible + .ui-switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ui-switch-label { font-size: 14px; font-weight: 600; }

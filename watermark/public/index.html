@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.64</div>
+      <div class="login-version">v 3.65</div>
     </div>
   </div>
 </div>
@@ -1906,6 +1906,12 @@
           <button class="seg-btn active" data-val="daily">Daily</button>
           <button class="seg-btn" data-val="monthly">Monthly</button>
         </div>
+        <!-- Hides the flag warnings on both tabs and in every export (CSV, Excel, PDF) -->
+        <label class="ui-switch" style="margin-left:auto">
+          <input type="checkbox" id="ds-hide-flags" role="switch">
+          <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+          <span class="ui-switch-label">Hide flags</span>
+        </label>
       </div>
       <div class="report-toolbar" id="ds-daily-bar">
         <button class="btn btn-secondary btn-sm" id="ds-prev" title="Previous day" aria-label="Previous day">&#8592;</button>
@@ -2358,7 +2364,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.64</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.65</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>

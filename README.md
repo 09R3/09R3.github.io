@@ -180,6 +180,14 @@ usage.
 **Monthly** tab. The Daily tab is one page per day: canal readings, staff gauges, well readings, water order vs what was read,
 and pump hours per plant, with anything out of the ordinary listed at the top.
 
+A **Hide flags** switch next to the Daily / Monthly tabs hides the flag
+warnings on both tabs: the "to check" list, the ⚠ lines and highlights, the
+"Flagged on more than one day" chips and the limits note. Every reading still
+shows. CSV, Excel and PDF exports follow the switch: CSV and Excel also drop
+the Check columns, and Monthly Excel drops the Flags sheet (the Excel endpoints
+take `hide_flags=1`). The switch is remembered on that device
+(`localStorage` `wm.ds.hideFlags`).
+
 - The server saves the day's report at **3:30 PM** (adjustable) and a
   **final** copy just after midnight (`daily_summaries`; a one-minute timer in
   `server.js`). Until midnight the report shows the latest readings with

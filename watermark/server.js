@@ -5888,11 +5888,18 @@ app.get('/api/reports/daily-summary/export', async (req, res) => {
   try {
     const v = await dailySummaryView(day);
     if (v.error) return res.status(400).json({ error: v.error });
+    // Summary → "Hide flags": leave out the Flagged list and every Check column
+    const hideFlags = req.query.hide_flags === '1';
     const mark = r => ({ added: 'Added after 3:30', changed: 'Changed after 3:30' }[v.marks[r.key]] || '');
     const chk = r => (r.flags || []).join('; ');
     const n = x => (x == null ? '' : x);
     const wb = XLSX.utils.book_new();
     const add = (name, aoa, cols) => {
+      const ci = hideFlags ? (aoa[0] || []).indexOf('Check') : -1;
+      if (ci >= 0) {
+        aoa = aoa.map(row => row.filter((_, i) => i !== ci));
+        cols = cols.filter((_, i) => i !== ci);
+      }
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws['!cols'] = cols.map(w => ({ wch: w }));
       XLSX.utils.book_append_sheet(wb, ws, name);
@@ -5904,7 +5911,7 @@ app.get('/api/reports/daily-summary/export', async (req, res) => {
       [`Canal readings: ${v.canal.length}`, `Staff gauges: ${v.gauges.length}`, `Well readings: ${v.wells.length}`],
       ...v.refreshes.map(r => [`Numbers changed — report refreshed ${r.at.replace('T', ' ').slice(0, 16)} by ${r.by} (${r.changes} row${r.changes === 1 ? '' : 's'} changed)`]),
       [],
-      ['Flagged', 'Check'], ...(flags.length ? flags : [['None', '']]),
+      ...(hideFlags ? [] : [['Flagged', 'Check'], ...(flags.length ? flags : [['None', '']])]),
       ...(v.removed.length ? [[], ['Removed after 3:30', v.removed.join('; ')]] : []),
     ], [36, 90]);
     add('Canal', [['Structure', 'Time', 'CFS', 'Totalizer (AF)', 'AF since last', 'Expected AF', 'Hours since last', 'Entered by', 'Notes', 'Check', 'After 3:30'],
@@ -6086,6 +6093,9 @@ app.get('/api/reports/monthly-summary/export', async (req, res) => {
   try {
     const m = await buildMonthlySummary(month);
     if (m.error) return res.status(400).json({ error: m.error });
+    // Summary → "Hide flags": no Flags sheet; the title moves to the first sheet
+    const hideFlags = req.query.hide_flags === '1';
+    const title = `Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`;
     const n = x => (x == null ? '' : x);
     const SEC = { canal: 'Canal', gauges: 'Staff Gauge', wells: 'Well', order: 'Water Order', plants: 'Pumping Plant' };
     const wb = XLSX.utils.book_new();
@@ -6094,11 +6104,11 @@ app.get('/api/reports/monthly-summary/export', async (req, res) => {
       ws['!cols'] = cols.map(w => ({ wch: w }));
       XLSX.utils.book_append_sheet(wb, ws, name);
     };
-    add('Flags', [[`Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`], [],
+    if (!hideFlags) add('Flags', [[title], [],
       ['Most flagged', 'Days'], ...(m.repeat.length ? m.repeat.map(r => [`${SEC[r.sec]} · ${r.name}`, r.days]) : [['None', '']]), [],
       ['Date', 'Section', 'Name', 'Time', 'Check'],
       ...m.flags.map(f => [f.day, SEC[f.sec], f.name, f.time, f.text])], [14, 14, 36, 7, 80]);
-    add('Canal AF', [['Turnout / turn-in', 'AF (month)', 'Days with AF', 'Days pending'],
+    add('Canal AF', [...(hideFlags ? [[title], []] : []), ['Turnout / turn-in', 'AF (month)', 'Days with AF', 'Days pending'],
       ...m.canal.map(r => [r.name, n(r.af), r.days, r.pending])], [34, 12, 12, 12]);
     add('Wells AF', [['Well', 'Area', 'AF (month)', 'Readings', 'Estimated ends'],
       ...m.wells.map(r => [r.name, r.area, n(r.af), r.readings, [r.start_est && 'start', r.end_est && 'end'].filter(Boolean).join(', ')])], [20, 12, 12, 10, 14]);
