@@ -618,7 +618,10 @@ filled in: date, time, flow, totalizer, gate, head, derived flow and notes.
 Reports → Canal Readings has two tabs. **Daily** is the original date-range
 report. **Monthly** lays out one table per turnout / turn-in like the monthly
 CVC turnout sheets: pick a month and tick any number of turnouts (All / None
-buttons; the selection is remembered on that device).
+buttons; the selection is remembered on that device). **If Read** selects just
+the turnouts with a reading between the 1st and the last day of the selected
+month and clears the rest (`read_in_month` from
+`/api/reports/canal/monthly/structures`).
 
 One row per day, from the last day of the previous month (the starting point)
 to the end of the month — or to today for the current month. A finished month

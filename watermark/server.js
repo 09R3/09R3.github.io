@@ -6362,20 +6362,24 @@ async function buildCanalMonthly(range, ids) {
 
 // Turnouts / turn-ins to offer for a month: everything in service, plus any
 // retired structure that still has readings in that month, so a past month's
-// report can still be run for it.
+// report can still be run for it. read_in_month = has a reading between the 1st
+// and the last day of the month (the selector's "If Read" button).
 app.get('/api/reports/canal/monthly/structures', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
   const range = canalMonthRange(req.query.month);
   if (!range) return res.status(400).json({ error: 'month must be YYYY-MM' });
   try {
     const { rows } = await pool.query(`
-      SELECT cs.structure_id, cs.structure_name, cs.in_service
+      SELECT cs.structure_id, cs.structure_name, cs.in_service,
+             EXISTS (SELECT 1 FROM readings_canal r
+                     WHERE r.structure_id = cs.structure_id
+                       AND r.reading_date BETWEEN $3 AND $2) AS read_in_month
       FROM canal_structures cs
       WHERE cs.in_service = true
          OR EXISTS (SELECT 1 FROM readings_canal r
                     WHERE r.structure_id = cs.structure_id
                       AND r.reading_date BETWEEN $1 AND $2)
       ORDER BY cs.sort_order, cs.structure_id
-    `, [range.start, range.monthEnd]);
+    `, [range.start, range.monthEnd, `${range.month}-01`]);
     res.json(rows);
   } catch (err) { handleErr(res, err); }
 });

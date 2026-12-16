@@ -15057,6 +15057,17 @@ document.addEventListener('click', e => {
 });
 el('canal-month-ms-all').addEventListener('click',  () => canalMonthlySetAll(true));
 el('canal-month-ms-none').addEventListener('click', () => canalMonthlySetAll(false));
+// "If Read": exactly the ones with a reading in the selected month (1st to last day)
+el('canal-month-ms-read').addEventListener('click', () => {
+  canalMonthlyStructs.forEach(s => {
+    const id = String(s.structure_id);
+    if (s.read_in_month) canalMonthlySelected.add(id); else canalMonthlySelected.delete(id);
+  });
+  canalMonthlySave();
+  updateCanalMonthlyBtn();
+  scheduleCanalMonthly();
+  if (!canalMonthlyStructs.some(s => s.read_in_month)) showToast('No turnouts read this month', 'info');
+});
 el('canal-month-ms-options').addEventListener('change', e => {
   const cb = e.target.closest('input[type=checkbox]');
   if (!cb) return;
