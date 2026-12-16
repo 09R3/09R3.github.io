@@ -435,7 +435,8 @@ function mapsUrl(lat, lon, label) {
 /* ── Location Modal ──────────────────────────────────────────────────────── */
 let _locationModalUrl = '';
 let _locationMap = null;
-function openLocationModal(lat, lon, name) {
+// shape (optional): { geometry, color } — drawn too, e.g. a dirt work outline.
+function openLocationModal(lat, lon, name, shape = null) {
   _locationModalUrl = mapsUrl(lat, lon, name);
   el('location-modal-name').textContent = name;
   el('location-modal-coords').textContent = `${Number(lat).toFixed(6)}, ${Number(lon).toFixed(6)}`;
@@ -447,7 +448,14 @@ function openLocationModal(lat, lon, name) {
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 20
     }).addTo(_locationMap);
-    L.marker([lat, lon]).addTo(_locationMap);
+    let shapeBounds = null;
+    if (shape?.geometry && shape.geometry.type !== 'Point') {
+      const lyr = L.geoJSON(shape.geometry, { style: () => ({ color: shape.color || '#e53935', weight: 3, fillOpacity: .3 }) }).addTo(_locationMap);
+      shapeBounds = lyr.getBounds();
+      _locationMap.fitBounds(shapeBounds, { padding: [30, 30], maxZoom: 18 });
+    } else {
+      L.marker([lat, lon]).addTo(_locationMap);
+    }
     _locationMap.invalidateSize();
 
     if (navigator.geolocation) {
@@ -463,9 +471,9 @@ function openLocationModal(lat, lon, name) {
         L.marker([latitude, longitude], { icon: locationIcon })
           .addTo(_locationMap)
           .bindPopup('<strong>You are here</strong>');
-        _locationMap.fitBounds(
-          L.latLngBounds([[lat, lon], [latitude, longitude]]).pad(0.2)
-        );
+        const b = L.latLngBounds([[lat, lon], [latitude, longitude]]);
+        if (shapeBounds) b.extend(shapeBounds);
+        _locationMap.fitBounds(b.pad(0.2));
       }, () => { /* permission denied or unavailable — silent */ });
     }
   }, 50);
@@ -607,6 +615,9 @@ function showScreen(name) {
     scada:           'SCADA Dashboard',
   };
   closeDrawer();
+
+  // Leaving Dirt Work: stop following the phone's location (battery)
+  if (prevScreen === 'dirt-work' && name !== 'dirt-work' && typeof dirtStopLocation === 'function') dirtStopLocation();
 
   // Stop the SCADA live stream when navigating away from its screen
   if (prevScreen === 'scada' && name !== 'scada' && typeof stopScadaStream === 'function') {
@@ -4534,411 +4545,890 @@ el('canal-issue-list').addEventListener('click', async e => {
 });
 
 // ── Dirt Work Issues ─────────────────────────────────────────────────────────
-let dirtWorkIssues    = [];
-let dirtWorkLoaded    = false;
-let dirtWorkShowResolved = false;
-let _dirtFilterPool   = '';
-let _dirtFilterType   = '';
-let _dirtFilterQ      = '';
-let dirtWorkNewLat    = null;
-let dirtWorkNewLon    = null;
-let dirtWorkNewPhotos = [];
+// ── Dirt Work (map + list) ────────────────────────────────────────────────────
+// Dirt Work opens on a Map / List choice.
+// Map: shows where you are; Outline (tap around an area) or Point (tap one spot),
+// then Redo / Cancel / Add Details. Open entries are red, repaired ones green.
+// Open entries always show; the date range at the top picks which repaired ones
+// show (by reported date). History lists what's on the map.
+// List: every entry, grouped by pool, open first. Expand for details, photos, a
+// map of just that entry, Assigned To and Mark Repaired (note + optional photo).
+// New entries and repairs are saved on the phone first (IndexedDB, photos too)
+// and sent when there's a connection, so they work with no signal.
+// Server: /api/dirt-work (see server.js). Photos: maintenance_attachments with
+// table_name 'dirt_work_issues', file_type 'photo' or 'after_photo'.
+const DIRT = {
+  TYPES: ['Washout', 'Grading/Berm Work', 'Other'],
+  SEVERITIES: ['Low', 'Medium', 'High', 'Urgent'],
+  POOLS: [1, 2, 3, 4, 5, 6, 7, 8],
+  OPEN_COLOR: '#e53935',
+  DONE_COLOR: '#2e9e44',
+  CACHE_KEY: 'wm.dirt.cache',
+  PREFS_KEY: 'wm.dirt.prefs',
+  SYNC_EVERY_MS: 120000,
+};
 
-async function initDirtWorkScreen() {
-  // Refresh assignee options (users + roles) and data on every visit.
-  await Promise.all([loadUsersList(), loadRolesList()]);
-  el('dirt-issue-assigned').innerHTML = assigneeSelectOptions('');
-  loadDirtWorkIssues();
+let dirtRows = [];          // from the server (or the cached copy when offline)
+let dirtPending = [];       // waiting to upload (IndexedDB)
+let dirtPrefs = null;
+let dirtMap = null, dirtLayer = null, dirtDraftLayer = null;
+let dirtSyncing = false, dirtSyncError = null, dirtWired = false;
+let dirtLoc = { marker: null, circle: null, watch: null, centred: false };
+const dirtDraw = { mode: null, pts: [] };
+let dirtFormPhotos = [];    // [{ blob, name, url }] for the new-entry form
+let dirtDraftGeom = null;
 
-  // Wire listeners only once.
-  if (dirtWorkLoaded) return;
-  dirtWorkLoaded = true;
+// ── storage ──
+function dirtLoadPrefs() {
+  if (dirtPrefs) return;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(DIRT.PREFS_KEY) || '{}') || {}; } catch { /* */ }
+  dirtPrefs = Object.assign({ range: '30', customFrom: '', customTo: '', listShow: 'all' }, saved);
+}
+function dirtSavePrefs() { try { localStorage.setItem(DIRT.PREFS_KEY, JSON.stringify(dirtPrefs)); } catch { /* */ } }
 
-  el('dirt-filter-pool').addEventListener('change', () => { _dirtFilterPool = el('dirt-filter-pool').value; applyDirtFilters(); });
-  el('dirt-filter-type').addEventListener('change', () => { _dirtFilterType = el('dirt-filter-type').value; applyDirtFilters(); });
-  let _dqT;
-  el('dirt-filter-q').addEventListener('input', () => {
-    clearTimeout(_dqT);
-    _dqT = setTimeout(() => { _dirtFilterQ = el('dirt-filter-q').value.trim(); applyDirtFilters(); }, 250);
+function dirtDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('watermark-dirt', 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore('pending', { keyPath: 'key' });
+    req.onsuccess = e => resolve(e.target.result);
+    req.onerror = () => reject(req.error);
   });
-
-  el('dirt-issue-date').value = todayISO();
-
-  el('dirt-new-issue-btn').addEventListener('click', () => {
-    el('dirt-new-issue-form').classList.remove('hidden');
-    el('dirt-new-issue-btn').classList.add('hidden');
+}
+async function dirtStore(mode, fn) {
+  const db = await dirtDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('pending', mode);
+    const out = fn(tx.objectStore('pending'));
+    tx.oncomplete = () => resolve(out?.result);
+    tx.onerror = () => reject(tx.error);
   });
+}
+const dirtPendingAll = () => dirtStore('readonly', s => s.getAll()).then(r => r || []).catch(() => []);
+const dirtPendingPut = item => dirtStore('readwrite', s => s.put(item));
+const dirtPendingDel = key => dirtStore('readwrite', s => s.delete(key));
 
-  el('dirt-cancel-btn').addEventListener('click', () => {
-    el('dirt-new-issue-form').classList.add('hidden');
-    el('dirt-new-issue-btn').classList.remove('hidden');
-    el('dirt-new-error').classList.add('hidden');
-    resetDirtNewForm();
-  });
-
-  el('dirt-new-loc-btn').addEventListener('click', () => {
-    if (!navigator.geolocation) return showToast('Geolocation not available', 'error');
-    el('dirt-new-loc-btn').disabled = true;
-    navigator.geolocation.getCurrentPosition(pos => {
-      dirtWorkNewLat = pos.coords.latitude;
-      dirtWorkNewLon = pos.coords.longitude;
-      el('dirt-new-coords').textContent = `${dirtWorkNewLat.toFixed(6)}, ${dirtWorkNewLon.toFixed(6)}`;
-      el('dirt-new-map-btn').classList.remove('hidden');
-      el('dirt-new-loc-btn').disabled = false;
-    }, () => {
-      showToast('Could not get location', 'error');
-      el('dirt-new-loc-btn').disabled = false;
-    });
-  });
-
-  el('dirt-new-map-btn').addEventListener('click', () => {
-    const lat = dirtWorkNewLat ?? 36.5;
-    const lon = dirtWorkNewLon ?? -119.5;
-    openGPSMapPick(lat, lon, (newLat, newLon) => {
-      dirtWorkNewLat = newLat;
-      dirtWorkNewLon = newLon;
-      el('dirt-new-coords').textContent = `${newLat.toFixed(6)}, ${newLon.toFixed(6)}`;
-    });
-  });
-
-  // Photo picker for new issue
-  const dirtNewPhotoInput = document.createElement('input');
-  dirtNewPhotoInput.type = 'file';
-  dirtNewPhotoInput.accept = 'image/*';
-  dirtNewPhotoInput.multiple = true;
-  dirtNewPhotoInput.style.display = 'none';
-  document.body.appendChild(dirtNewPhotoInput);
-
-  el('dirt-new-photo-btn').addEventListener('click', () => dirtNewPhotoInput.click());
-
-  dirtNewPhotoInput.addEventListener('change', async () => {
-    const files = [...dirtNewPhotoInput.files];
-    dirtNewPhotoInput.value = '';
-    if (!files.length) return;
-    const entries = files.map(f => ({ file: f, gps: null }));
-    dirtWorkNewPhotos.push(...entries);
-    renderDirtNewPhotoList();
-    await Promise.all(entries.map(async entry => {
-      entry.gps = await readExifGPS(entry.file);
-      if (entry.gps) renderDirtNewPhotoList();
-    }));
-  });
-
-  el('dirt-new-photo-list').addEventListener('click', e => {
-    const rm = e.target.closest('.maint-aq-remove');
-    if (rm) {
-      dirtWorkNewPhotos.splice(parseInt(rm.dataset.idx), 1);
-      renderDirtNewPhotoList();
-    }
-  });
-
-  el('dirt-submit-btn').addEventListener('click', async () => {
-    clearError('dirt-new-error');
-    const desc = el('dirt-issue-desc').value.trim();
-    if (!desc) return showError('dirt-new-error', 'Description is required');
-    const _save = beginSave(el('dirt-submit-btn'));
-    try {
-      const photoGPS = dirtWorkNewPhotos.find(p => p.gps)?.gps ?? null;
-      const lat = dirtWorkNewLat ?? photoGPS?.lat ?? null;
-      const lon = dirtWorkNewLon ?? photoGPS?.lon ?? null;
-      const body = {
-        pool:           el('dirt-issue-pool').value || null,
-        work_type:      el('dirt-issue-type').value || null,
-        description:    desc,
-        location_notes: el('dirt-issue-location').value.trim() || null,
-        assigned_to:    el('dirt-issue-assigned').value || null,
-        reported_date:  el('dirt-issue-date').value || null,
-        notes:          el('dirt-issue-notes').value.trim() || null,
-        gps_lat:        lat,
-        gps_lon:        lon,
-      };
-      const newIssue = await api('POST', '/api/dirt-work-issues', body);
-      if (dirtWorkNewPhotos.length) {
-        const entityName = `dirt-pool${body.pool || 'x'}`;
-        const pending = dirtWorkNewPhotos.map(p => ({ file: p.file, fileType: 'photo' }));
-        await doUploadIssueAttachments(newIssue.issue_id, 'dirt_work_issues', pending, entityName);
-      }
-      el('dirt-new-issue-form').classList.add('hidden');
-      el('dirt-new-issue-btn').classList.remove('hidden');
-      resetDirtNewForm();
-      await loadDirtWorkIssues();
-      showToast('Issue submitted', 'success');
-      refreshMaintenanceBadges();
-    } catch (err) {
-      showError('dirt-new-error', err.message);
-    } finally {
-      _save();
-    }
-  });
-
-  el('dirt-show-resolved-btn').addEventListener('click', () => {
-    dirtWorkShowResolved = !dirtWorkShowResolved;
-    el('dirt-show-resolved-btn').textContent = dirtWorkShowResolved ? 'Hide Resolved' : 'Show Resolved';
-    loadDirtWorkIssues();
+function dirtUuid() {
+  try { if (crypto.randomUUID) return crypto.randomUUID(); } catch { /* */ }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16);
   });
 }
 
-function resetDirtNewForm() {
-  dirtWorkNewPhotos = [];
-  dirtWorkNewLat = null;
-  dirtWorkNewLon = null;
-  el('dirt-issue-pool').value = '';
-  el('dirt-issue-type').value = '';
-  el('dirt-issue-desc').value = '';
-  el('dirt-issue-location').value = '';
-  el('dirt-issue-assigned').value = '';
-  el('dirt-issue-date').value = todayISO();
-  el('dirt-issue-notes').value = '';
-  el('dirt-new-coords').textContent = '';
-  el('dirt-new-map-btn').classList.add('hidden');
-  renderDirtNewPhotoList();
-}
-
-function renderDirtNewPhotoList() {
-  const listEl = el('dirt-new-photo-list');
-  if (!dirtWorkNewPhotos.length) { listEl.innerHTML = ''; return; }
-  listEl.innerHTML = dirtWorkNewPhotos.map((p, i) => `
-    <div class="maint-aq-item">
-      <span class="maint-aq-badge">PIC</span>
-      <span style="flex:1;font-size:0.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(p.file.name)}</span>
-      <button class="maint-aq-remove" data-idx="${i}">×</button>
-    </div>`).join('');
-}
-
-async function loadDirtWorkIssues() {
+// Phone photos are big: shrink to 2000 px JPEG before storing / sending.
+// Anything the browser can't decode is kept as it is.
+async function dirtShrinkPhoto(file) {
   try {
-    dirtWorkIssues = await api('GET', `/api/dirt-work-issues?include_resolved=${dirtWorkShowResolved}`);
-    populateDirtFilterDropdowns();
-    applyDirtFilters();
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    if (blob && blob.size < file.size) return { blob, name: file.name.replace(/\.[^.]+$/, '') + '.jpg' };
+  } catch { /* keep original */ }
+  return { blob: file, name: file.name || 'photo.jpg' };
+}
+
+// ── helpers ──
+const dirtIsOpen = r => r.status !== 'resolved';
+const dirtColor = r => (dirtIsOpen(r) ? DIRT.OPEN_COLOR : DIRT.DONE_COLOR);
+const dirtMine = r => r.entered_by === currentUser?.username;
+const dirtCanEdit = r => dirtMine(r) || isSupervisorLevel(currentUser?.role);
+function dirtFmtDate(d) {
+  if (!d) return '';
+  const sameYear = String(d).slice(0, 4) === String(new Date().getFullYear());
+  return localDateStr(d, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+}
+const dirtTitle = r => `Pool ${r.pool || '?'} — ${r.work_type || 'Dirt Work'}`;
+function dirtGeom(r) {
+  if (r.geometry && r.geometry.type) return r.geometry;
+  if (r.gps_lat != null && r.gps_lon != null) return { type: 'Point', coordinates: [Number(r.gps_lon), Number(r.gps_lat)] };
+  return null;
+}
+function dirtCentre(r) {
+  const g = dirtGeom(r);
+  if (!g) return null;
+  if (g.type === 'Point') return { lat: g.coordinates[1], lon: g.coordinates[0] };
+  const ring = g.coordinates[0].slice(0, -1);
+  return { lat: ring.reduce((t, c) => t + c[1], 0) / ring.length, lon: ring.reduce((t, c) => t + c[0], 0) / ring.length };
+}
+const dirtPhotoUrl = p => `/uploads/${String(p.path).split('/').map(encodeURIComponent).join('/')}`;
+
+// Server rows plus anything waiting on this phone: new entries show as open
+// with "waiting to upload"; a waiting repair shows its entry as repaired.
+function dirtAllRows() {
+  const rows = dirtRows.map(r => {
+    const rep = dirtPending.find(p => p.kind === 'repair' && p.issue_id === r.issue_id);
+    return rep ? { ...r, status: 'resolved', resolved_date: rep.date, resolved_by: rep.owner,
+                   resolved_by_name: currentUser?.full_name, resolution_notes: rep.notes, _pendingRepair: true } : r;
+  });
+  for (const p of dirtPending) {
+    if (p.kind !== 'create' || (p.issue_id && rows.some(r => r.issue_id === p.issue_id))) continue;
+    rows.push({ ...p.payload, issue_id: null, _key: p.key, _pending: true, _error: p.error || null,
+                status: 'open', entered_by: p.owner, entered_by_name: p.payload.reported_by,
+                photos: [], _localPhotos: p.photos.length });
+  }
+  return rows;
+}
+
+function dirtInRange(r) {
+  if (dirtIsOpen(r)) return true;                       // open: always shown
+  const f = dirtPrefs.range;
+  if (f === 'all') return true;
+  const at = new Date(`${r.reported_date || '1970-01-01'}T${r.reported_time || '00:00'}`);
+  if (f === 'year') return at.getFullYear() === new Date().getFullYear();
+  if (f === '6m') { const from = new Date(); from.setMonth(from.getMonth() - 6); return at >= from; }
+  if (f === 'custom') {
+    const from = dirtPrefs.customFrom ? new Date(`${dirtPrefs.customFrom}T00:00`) : null;
+    const to   = dirtPrefs.customTo   ? new Date(`${dirtPrefs.customTo}T23:59:59.999`) : null;
+    return (!from || at >= from) && (!to || at <= to);
+  }
+  return (Date.now() - at.getTime()) / 86400000 <= Number(f);
+}
+
+// ── data ──
+async function dirtLoad() {
+  dirtPending = await dirtPendingAll();
+  try {
+    dirtRows = await api('GET', '/api/dirt-work');
+    try { localStorage.setItem(DIRT.CACHE_KEY, JSON.stringify(dirtRows)); } catch { /* too big: fine */ }
   } catch {
-    el('dirt-issue-list').innerHTML = `<div class="placeholder-msg">Failed to load.</div>`;
+    try { dirtRows = JSON.parse(localStorage.getItem(DIRT.CACHE_KEY) || '[]') || []; } catch { dirtRows = []; }
+    if (!dirtRows.length && !dirtPending.length) throw new Error('Failed to load.');
   }
+  dirtRefresh();
 }
 
-function populateDirtFilterDropdowns() {
-  const pSel = el('dirt-filter-pool');
-  const prevPool = pSel.value;
-  const pools = [...new Set(dirtWorkIssues.map(i => i.pool).filter(Boolean))].sort((a, b) => Number(a) - Number(b));
-  pSel.innerHTML = '<option value="">All Pools</option>' +
-    pools.map(p => `<option value="${escHtml(p)}"${p === prevPool ? ' selected' : ''}>Pool ${escHtml(p)}</option>`).join('');
-
-  const tSel = el('dirt-filter-type');
-  const prevType = tSel.value;
-  const types = [...new Set(dirtWorkIssues.map(i => i.work_type).filter(Boolean))].sort();
-  tSel.innerHTML = '<option value="">All Types</option>' +
-    types.map(t => `<option value="${escHtml(t)}"${t === prevType ? ' selected' : ''}>${escHtml(t)}</option>`).join('');
+function dirtRefresh() {
+  const all = dirtAllRows();
+  const open = all.filter(dirtIsOpen).length;
+  el('dirt-tile-open').textContent = open ? `${open} open` : '';
+  const waiting = dirtPending.filter(p => p.owner === currentUser?.username).length;
+  el('dirt-tile-pending').textContent = waiting ? `${waiting} waiting to upload` : '';
+  dirtSyncChips();
+  if (!el('dirt-panel-map').classList.contains('hidden')) { dirtRender(); dirtRenderHistory(); }
+  if (!el('dirt-panel-list').classList.contains('hidden')) dirtRenderList();
 }
 
-function applyDirtFilters() {
-  let items = dirtWorkIssues;
-  if (_dirtFilterPool) items = items.filter(i => String(i.pool) === _dirtFilterPool);
-  if (_dirtFilterType) items = items.filter(i => i.work_type === _dirtFilterType);
-  if (_dirtFilterQ) {
-    const q = _dirtFilterQ.toLowerCase();
-    items = items.filter(i =>
-      [i.pool ? `pool ${i.pool}` : '', i.work_type, i.description, i.location_notes,
-       i.action_taken, i.resolution_notes, i.assigned_to, i.entered_by_full_name, i.notes]
-        .some(f => (f || '').toLowerCase().includes(q))
-    );
-  }
-  renderDirtWorkIssues(items);
-}
-
-function renderDirtWorkIssues(items) {
-  const list = el('dirt-issue-list');
-  if (!items.length) {
-    const hasF = _dirtFilterPool || _dirtFilterType || _dirtFilterQ;
-    list.innerHTML = `<div class="placeholder-msg">${hasF ? 'No matching issues.' : `No ${dirtWorkShowResolved ? '' : 'open '}issues.`}</div>`;
-    return;
-  }
-  list.innerHTML = items.map(issue => {
-    const statusClass = issue.status.replace('_', '-');
-    const poolLabel   = issue.pool ? `Pool ${escHtml(issue.pool)}` : 'No Pool';
-    const typeLabel   = issue.work_type ? ` — ${escHtml(issue.work_type)}` : '';
-    const snippet     = (issue.description || '').slice(0, 80) + (issue.description?.length > 80 ? '…' : '');
-    const entityName  = `dirt-pool${issue.pool || 'x'}`.slice(0, 30);
-    const hasGPS      = issue.gps_lat != null && issue.gps_lon != null;
-    return `
-      <div class="equip-issue-item" data-issue-id="${issue.issue_id}" data-entity-name="${entityName}">
-        <div class="equip-issue-header">
-          <div class="equip-issue-meta">
-            <div class="equip-issue-name">${poolLabel}${typeLabel}</div>
-            <div class="equip-issue-snippet">${escHtml(snippet)}</div>
-          </div>
-          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <span class="status-pill ${statusClass}">${issue.status.replace('_',' ')}</span>
-            <span class="equip-issue-date">${issue.reported_date?.slice(0,10) || ''}</span>
-          </div>
-        </div>
-        <div class="equip-issue-body hidden">
-          <div class="form-group">
-            <label>Pool</label>
-            <div style="font-size:0.9rem;padding:6px 0">${issue.pool ? `Pool ${escHtml(issue.pool)}` : '—'}</div>
-          </div>
-          <div class="form-group">
-            <label>Work Type</label>
-            <div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.work_type || '—')}</div>
-          </div>
-          <div class="form-group">
-            <label>Description</label>
-            <div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.description || '')}</div>
-          </div>
-          ${issue.location_notes ? `<div class="form-group"><label>Location Notes</label><div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.location_notes)}</div></div>` : ''}
-          <div class="form-group">
-            <label>Assigned To</label>
-            <select class="ctrl-select issue-assigned">${assigneeSelectOptions(issue.assigned_to)}</select>
-          </div>
-          <div class="form-group">
-            <label>Status</label>
-            <select class="ctrl-select issue-status-select">
-              <option value="open"        ${issue.status==='open'        ?'selected':''}>Open</option>
-              <option value="in_progress" ${issue.status==='in_progress' ?'selected':''}>In Progress</option>
-              <option value="resolved"    ${issue.status==='resolved'    ?'selected':''}>Resolved</option>
-            </select>
-          </div>
-          <div class="form-group issue-action-group" style="${issue.status==='in_progress' ? '' : 'display:none'}">
-            <label>Action Taken</label>
-            <textarea class="ctrl-textarea issue-action-taken" rows="2" placeholder="Describe the action being taken…">${escHtml(issue.action_taken || '')}</textarea>
-          </div>
-          <div class="issue-res-group" style="${issue.status==='resolved' ? '' : 'display:none'}">
-            <div class="form-group">
-              <label>Resolution Notes</label>
-              <textarea class="ctrl-textarea issue-res-notes" rows="2" placeholder="Describe how it was resolved…">${escHtml(issue.resolution_notes || '')}</textarea>
-            </div>
-            <div class="form-group">
-              <label>PO Number</label>
-              <input type="text" class="ctrl-input issue-po-number" value="${escHtml(issue.po_number || '')}" placeholder="Optional">
-            </div>
-            <div class="form-group">
-              <label>Cost ($)</label>
-              <input type="number" class="ctrl-input issue-cost" value="${issue.cost != null ? issue.cost : ''}" placeholder="0.00" min="0" step="0.01">
-            </div>
-          </div>
-          <div class="form-group">
-            <label>Notes</label>
-            <textarea class="ctrl-textarea issue-notes" rows="2" placeholder="Additional notes…">${escHtml(issue.notes || '')}</textarea>
-          </div>
-          <div class="form-group">
-            <div class="maint-attach-btns">
-              <button type="button" class="btn btn-secondary btn-sm issue-pic-btn">${icon('photo')} Photo(s)</button>
-              ${hasGPS ? `<button type="button" class="btn btn-secondary btn-sm dirt-map-btn" data-lat="${issue.gps_lat}" data-lon="${issue.gps_lon}">&#127757; Map</button>
-              <button type="button" class="btn btn-secondary btn-sm dirt-pick-btn" data-lat="${issue.gps_lat}" data-lon="${issue.gps_lon}">&#128204; Update Location</button>` : `<button type="button" class="btn btn-secondary btn-sm dirt-pick-btn" data-lat="" data-lon="">&#128204; Set Location</button>`}
-              ${Number(issue.attachment_count) > 0 ? `<button type="button" class="btn btn-secondary btn-sm issue-files-btn">${icon('attachments')} ${issue.attachment_count} file${issue.attachment_count > 1 ? 's' : ''}</button>` : ''}
-            </div>
-            <div class="maint-attach-queue issue-attach-queue hidden"></div>
-            <div class="maint-hist-attach-area issue-files-area hidden"></div>
-          </div>
-          <div class="error-msg hidden issue-update-error"></div>
-          <button class="btn btn-save issue-save-btn" style="width:100%" data-table="dirt_work_issues">Save Changes</button>
-        </div>
-      </div>`;
-  }).join('');
-
-  // Wire status-change visibility for action/resolution groups
-  list.querySelectorAll('.issue-status-select').forEach(sel => {
-    sel.addEventListener('change', () => {
-      const body = sel.closest('.equip-issue-body');
-      body.querySelector('.issue-action-group').style.display = sel.value === 'in_progress' ? '' : 'none';
-      body.querySelector('.issue-res-group').style.display    = sel.value === 'resolved'    ? '' : 'none';
-    });
+function dirtSyncChips() {
+  const waiting = dirtPending.filter(p => p.owner === currentUser?.username);
+  const failed = waiting.filter(p => p.error);
+  document.querySelectorAll('.dirt-sync-chip').forEach(chip => {
+    chip.classList.remove('warn');
+    if (dirtSyncing) { chip.textContent = 'Uploading…'; return; }
+    if (failed.length) { chip.textContent = `${failed.length} couldn't upload — tap`; chip.classList.add('warn'); return; }
+    if (dirtSyncError) { chip.textContent = 'Upload failed — tap to retry'; chip.classList.add('warn'); return; }
+    if (waiting.length) { chip.textContent = `${waiting.length} waiting to upload`; chip.classList.add('warn'); return; }
+    chip.textContent = navigator.onLine ? 'Synced' : 'Offline';
   });
 }
 
-// Issue list interactions for dirt work (delegated)
-el('dirt-issue-list').addEventListener('click', async e => {
-  const item = e.target.closest('.equip-issue-item');
-  if (!item) return;
+async function dirtUploadPhoto(issueId, photo, fileType, label) {
+  const type = photo.blob.type || 'image/jpeg';
+  const ext = ({ 'image/png': 'png', 'image/heic': 'heic', 'image/heif': 'heif', 'image/webp': 'webp' })[type] || 'jpg';
+  const fd = new FormData();
+  fd.append('file', new File([photo.blob], `${label}_${fileType === 'after_photo' ? 'after' : 'photo'}_${Date.now()}.${ext}`, { type }));
+  const res = await fetch(`/api/maintenance/attachment?table_name=dirt_work_issues&record_id=${issueId}&file_type=${fileType}&category=general`,
+    { method: 'POST', body: fd });
+  // A file the server won't take (400) won't get better on a retry.
+  if (!res.ok && res.status !== 400) throw new Error(`Photo upload: server returned ${res.status}`);
+}
 
-  if (e.target.closest('.equip-issue-header')) {
-    item.querySelector('.equip-issue-body').classList.toggle('hidden');
-    return;
-  }
-
-  if (e.target.classList.contains('issue-pic-btn')) {
-    issueCardActiveId = item.dataset.issueId;
-    issueCardActiveTable = 'dirt_work_issues';
-    issuePicInput.click();
-    return;
-  }
-
-  if (e.target.classList.contains('dirt-map-btn')) {
-    openGPSMap(parseFloat(e.target.dataset.lat), parseFloat(e.target.dataset.lon));
-    return;
-  }
-
-  if (e.target.classList.contains('dirt-pick-btn')) {
-    const lat = parseFloat(e.target.dataset.lat) || 36.5;
-    const lon = parseFloat(e.target.dataset.lon) || -119.5;
-    const issueId = item.dataset.issueId;
-    openGPSMapPick(lat, lon, async (newLat, newLon) => {
-      try {
-        await api('PATCH', `/api/dirt-work-issues/${issueId}`, { gps_lat: newLat, gps_lon: newLon });
-        await loadDirtWorkIssues();
-        showToast('Location updated', 'success');
-      } catch (err) { showToast(err.message, 'error'); }
-    });
-    return;
-  }
-
-  if (e.target.classList.contains('issue-files-btn')) {
-    const area = item.querySelector('.issue-files-area');
-    if (!area.classList.contains('hidden')) { area.classList.add('hidden'); return; }
-    area.classList.remove('hidden');
-    if (area.dataset.loaded) return;
-    area.innerHTML = '<div style="font-size:0.8rem;color:var(--text-dim)">Loading…</div>';
-    try {
-      const atts = await api('GET', `/api/maintenance/attachments?table_name=dirt_work_issues&record_id=${item.dataset.issueId}`);
-      area.dataset.loaded = '1';
-      if (!atts.length) { area.innerHTML = '<div class="maint-att-empty">No files</div>'; return; }
-      area.innerHTML = atts.map(a => {
-        const isPdf = a.mime_type === 'application/pdf' || a.original_name.endsWith('.pdf');
-        const url   = `/uploads/${a.rel_path.split('/').map(encodeURIComponent).join('/')}`;
-        return `<div class="maint-att-item" data-url="${url}" data-pdf="${isPdf}" data-name="${a.original_name.replace(/"/g,'&quot;')}">
-          <div class="maint-att-thumb">${isPdf ? `<span class="maint-att-pdf-icon">${icon('invoice', 28)}</span>` : `<img src="${url}" loading="lazy" alt="">`}</div>
-          <span class="maint-att-type-badge">PIC</span>
-          <div class="maint-att-name">${a.original_name}</div>
-        </div>`;
-      }).join('');
-      area.querySelectorAll('.maint-att-item').forEach(card =>
-        card.addEventListener('click', () => openAttachmentPreview(card.dataset.url, card.dataset.name, card.dataset.pdf === 'true'))
-      );
-    } catch (err) { area.innerHTML = `<div class="maint-att-empty" style="color:var(--red-light)">${err.message}</div>`; }
-    return;
-  }
-
-  if (e.target.classList.contains('issue-save-btn')) {
-    const issueId     = item.dataset.issueId;
-    const status      = item.querySelector('.issue-status-select').value;
-    const actionTaken = item.querySelector('.issue-action-taken').value.trim() || null;
-    const resNotes    = item.querySelector('.issue-res-notes').value.trim()    || null;
-    const poNumber    = item.querySelector('.issue-po-number')?.value.trim()   || null;
-    const costVal     = item.querySelector('.issue-cost')?.value;
-    const cost        = costVal !== '' ? parseFloat(costVal) : null;
-    const notes       = item.querySelector('.issue-notes').value.trim()        || null;
-    const assignedTo  = item.querySelector('.issue-assigned').value             || null;
-    const errEl       = item.querySelector('.issue-update-error');
-    errEl.classList.add('hidden');
-    e.target.disabled = true;
-    try {
-      const pending = issueCardFiles.get(issueId) || [];
-      await api('PATCH', `/api/dirt-work-issues/${issueId}`, {
-        status, action_taken: actionTaken, resolution_notes: resNotes,
-        po_number: poNumber, cost, notes, assigned_to: assignedTo,
-      });
-      if (pending.length) {
-        await doUploadIssueAttachments(issueId, 'dirt_work_issues', pending, item.dataset.entityName);
-        issueCardFiles.delete(issueId);
+// Send everything this user has waiting. Stops at the first network failure
+// and tries again later (every 2 min, when back online, or on a chip tap).
+async function dirtSync() {
+  if (dirtSyncing || !navigator.onLine || !currentUser) { dirtSyncChips(); return; }
+  dirtSyncing = true; dirtSyncChips();
+  let changed = false;
+  try {
+    dirtPending = await dirtPendingAll();
+    for (const item of dirtPending.filter(p => p.owner === currentUser.username && !p.error)) {
+      const label = `dirt-pool${item.payload?.pool || item.pool || 'x'}-${(item.payload?.work_type || 'work').replace(/[^a-z0-9]+/gi, '-')}`.slice(0, 40);
+      if (item.kind === 'create' && !item.issue_id) {
+        const res = await fetch('/api/dirt-work', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify(item.payload) });
+        const body = await res.json().catch(() => ({}));
+        if (res.status >= 400 && res.status < 500 && res.status !== 401) {
+          item.error = body.error || `Server returned ${res.status}`;
+          await dirtPendingPut(item); changed = true;
+          showToast(`Dirt work entry not uploaded: ${item.error}`, 'error');
+          continue;
+        }
+        if (!res.ok) throw new Error(body.error || `Server returned ${res.status}`);
+        item.issue_id = body.issue_id;
+        await dirtPendingPut(item); changed = true;
       }
-      await loadDirtWorkIssues();
-      showToast('Issue updated', 'success');
-      refreshMaintenanceBadges();
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.classList.remove('hidden');
-      e.target.disabled = false;
+      if (item.kind === 'repair' && !item.sent) {
+        const res = await fetch(`/api/dirt-work/${item.issue_id}/repair`, { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes: item.notes }) });
+        if (res.status === 404) { await dirtPendingDel(item.key); changed = true; continue; }
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        item.sent = true;
+        await dirtPendingPut(item); changed = true;
+      }
+      for (const ph of item.photos) {
+        if (ph.done) continue;
+        await dirtUploadPhoto(item.issue_id, ph, item.kind === 'repair' ? 'after_photo' : 'photo', label);
+        ph.done = true;
+        await dirtPendingPut(item);
+      }
+      await dirtPendingDel(item.key); changed = true;
     }
+    dirtSyncError = null;
+  } catch (err) {
+    dirtSyncError = err.message || 'Upload failed';
+  } finally {
+    dirtSyncing = false;
+    dirtPending = await dirtPendingAll();
+    if (changed) {
+      refreshMaintenanceBadges();
+      try { await dirtLoad(); } catch { dirtRefresh(); }
+    } else dirtRefresh();
   }
-});
+}
+
+// ── navigation ──
+async function initDirtWorkScreen() {
+  dirtLoadPrefs();
+  try { await Promise.all([loadUsersList(), loadRolesList()]); } catch { /* Assigned To list may be short offline */ }
+  if (!dirtWired) dirtWire();
+  dirtCloseView();
+  try { await dirtLoad(); } catch { /* the panels show the error */ }
+  dirtSync();
+}
+
+function dirtOpenView(view) {
+  el('dirt-main').classList.add('hidden');
+  el('dirt-panel-map').classList.toggle('hidden', view !== 'map');
+  el('dirt-panel-list').classList.toggle('hidden', view !== 'list');
+  setPanelNav(el('screen-dirt-work'), dirtCloseView, `Dirt Work - ${view === 'map' ? 'Map' : 'List'}`);
+  if (view === 'map') dirtShowMap();
+  else dirtRenderList();
+}
+
+function dirtCloseView() {
+  if (dirtDraw.mode) dirtCancelDraw();
+  dirtCloseSheets();
+  dirtStopLocation();
+  el('dirt-panel-map').classList.add('hidden');
+  el('dirt-panel-list').classList.add('hidden');
+  el('dirt-main').classList.remove('hidden');
+  setPanelNav(el('screen-dirt-work'), () => showScreen('dashboard'), 'Dirt Work');
+}
+
+// ── map ──
+function dirtShowMap() {
+  if (typeof L === 'undefined') {
+    el('dirt-wrap').innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+    return;
+  }
+  el('dirt-range').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.range === dirtPrefs.range));
+  el('dirt-custom-row').classList.toggle('hidden', dirtPrefs.range !== 'custom');
+  el('dirt-from').value = dirtPrefs.customFrom || '';
+  el('dirt-to').value = dirtPrefs.customTo || '';
+  if (!dirtMap) dirtBuildMap();
+  requestAnimationFrame(() => dirtMap.invalidateSize());
+  dirtRender();
+  dirtStartLocation();
+}
+
+function dirtBuildMap() {
+  dirtMap = L.map('dirt-map', { zoomControl: false }).setView(SPRAY.CENTER, SPRAY.ZOOM);
+  dirtMap.createPane('labels');
+  dirtMap.getPane('labels').style.zIndex = 450;
+  dirtMap.getPane('labels').style.pointerEvents = 'none';
+  const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 21, maxNativeZoom: 19, attribution: 'Imagery &copy; Esri' }).addTo(dirtMap);
+  const streets = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    { maxZoom: 21, maxNativeZoom: 19, attribution: '&copy; OpenStreetMap contributors' });
+  const reference = L.layerGroup([
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 21, maxNativeZoom: 19, pane: 'labels' }),
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 21, maxNativeZoom: 19, pane: 'labels' }),
+  ]).addTo(dirtMap);
+  L.control.layers({ 'Satellite': satellite, 'Street Map': streets }, { 'Roads & Places': reference }, { position: 'topright' }).addTo(dirtMap);
+  if (!L.Browser.mobile) L.control.zoom({ position: 'topright' }).addTo(dirtMap);
+  dirtLayer = L.featureGroup().addTo(dirtMap);
+  dirtDraftLayer = L.featureGroup().addTo(dirtMap);
+  dirtMap.on('click', e => {
+    if (dirtDraw.mode === 'outline') { dirtDraw.pts.push(e.latlng); dirtUpdateDraft(); }
+    else if (dirtDraw.mode === 'point') { dirtDraw.pts = [e.latlng]; dirtUpdateDraft(); }
+  });
+}
+
+function dirtRender() {
+  if (!dirtLayer) return;
+  dirtLayer.clearLayers();
+  const shown = dirtAllRows().filter(dirtInRange);
+  // Repaired underneath, open on top
+  shown.sort((a, b) => (dirtIsOpen(a) - dirtIsOpen(b)));
+  for (const r of shown) {
+    const g = dirtGeom(r);
+    if (!g) continue;
+    const c = dirtColor(r);
+    const layer = g.type === 'Point'
+      ? L.circleMarker([g.coordinates[1], g.coordinates[0]], {
+          radius: r.severity === 'Urgent' ? 11 : 9, color: '#FFFFFF', weight: 2, fillColor: c, fillOpacity: 1,
+          dashArray: r._pending ? '3 3' : null })
+      : L.geoJSON(g, { style: () => ({ color: c, weight: 3, fillColor: c, fillOpacity: .3, dashArray: r._pending ? '6 5' : null }) });
+    layer.on('click', e => {
+      if (dirtDraw.mode) return;
+      L.DomEvent.stopPropagation(e);
+      dirtOpenEntrySheet(r);
+    });
+    dirtLayer.addLayer(layer);
+  }
+  const open = shown.filter(dirtIsOpen).length, done = shown.length - open;
+  el('dirt-key').innerHTML = `<span><i style="background:${DIRT.OPEN_COLOR}"></i>${open} open</span>
+    <span><i style="background:${DIRT.DONE_COLOR}"></i>${done} repaired</span>`;
+}
+
+// Current location: followed while the map is open; the map centres on the
+// first fix. Stopped when you leave the map (battery).
+function dirtShowLocation(pos) {
+  const ll = L.latLng(pos.coords.latitude, pos.coords.longitude);
+  if (!dirtLoc.marker) {
+    dirtLoc.circle = L.circle(ll, { radius: pos.coords.accuracy, color: '#2A8CFF', weight: 1, fillOpacity: .12, interactive: false }).addTo(dirtMap);
+    dirtLoc.marker = L.circleMarker(ll, { radius: 8, color: '#FFFFFF', weight: 3, fillColor: '#2A8CFF', fillOpacity: 1, interactive: false }).addTo(dirtMap);
+  } else {
+    dirtLoc.marker.setLatLng(ll); dirtLoc.circle.setLatLng(ll).setRadius(pos.coords.accuracy);
+  }
+  return ll;
+}
+function dirtStartLocation() {
+  if (!navigator.geolocation || dirtLoc.watch !== null) return;
+  el('dirt-locate-btn').classList.add('active');
+  dirtLoc.watch = navigator.geolocation.watchPosition(pos => {
+    const ll = dirtShowLocation(pos);
+    if (!dirtLoc.centred) { dirtMap.setView(ll, Math.max(dirtMap.getZoom(), 17)); dirtLoc.centred = true; }
+  }, err => {
+    dirtStopLocation();
+    if (err && err.code === 1) showToast('Location is blocked. Allow it in your browser settings.', 'error');
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+}
+function dirtStopLocation() {
+  if (dirtLoc.watch !== null) navigator.geolocation.clearWatch(dirtLoc.watch);
+  dirtLoc.watch = null;
+  el('dirt-locate-btn')?.classList.remove('active');
+}
+
+// ── drawing ──
+const DIRT_HINTS = {
+  outline: 'Tap around the edge of the area. Tap the first point to finish.',
+  point:   'Tap the spot on the map, or use My Spot.',
+};
+function dirtStartDraw(mode) {
+  if (dirtDraw.mode) dirtCancelDraw();
+  dirtCloseSheets();
+  Object.assign(dirtDraw, { mode, pts: [] });
+  el('dirt-wrap').classList.add('drawing');
+  el('dirt-drawbar').classList.remove('hidden');
+  el('dirt-undo-btn').classList.toggle('hidden', mode !== 'outline');
+  el('dirt-gps-btn').classList.toggle('hidden', mode !== 'point');
+  dirtMap.doubleClickZoom.disable();
+  dirtUpdateDraft();
+}
+function dirtEndDraw() {
+  Object.assign(dirtDraw, { mode: null, pts: [] });
+  el('dirt-wrap').classList.remove('drawing');
+  el('dirt-drawbar').classList.add('hidden');
+  dirtMap?.doubleClickZoom.enable();
+}
+function dirtCancelDraw() { dirtEndDraw(); dirtDraftLayer?.clearLayers(); dirtDraftGeom = null; }
+
+function dirtDraftGeometry() {
+  const pts = dirtDraw.pts;
+  if (dirtDraw.mode === 'point') return pts.length ? { type: 'Point', coordinates: [pts[0].lng, pts[0].lat] } : null;
+  if (pts.length < 3) return null;
+  const ring = pts.map(p => [p.lng, p.lat]);
+  ring.push(ring[0]);
+  return { type: 'Polygon', coordinates: [ring] };
+}
+function dirtUpdateDraft() {
+  dirtDraftLayer.clearLayers();
+  const pts = dirtDraw.pts, geom = dirtDraftGeometry();
+  const draft = { color: '#FFFFFF', weight: 2, dashArray: '6 5', fillColor: '#FFFFFF', fillOpacity: .3, interactive: false };
+  if (dirtDraw.mode === 'outline') {
+    if (geom) dirtDraftLayer.addLayer(L.geoJSON(geom, { style: () => draft, interactive: false }));
+    else if (pts.length === 2) dirtDraftLayer.addLayer(L.polyline(pts, draft));
+    pts.forEach((p, i) => {
+      const closer = i === 0 && pts.length >= 3;
+      const m = L.circleMarker(p, { radius: closer ? 11 : 6, color: '#FFFFFF', weight: 2, fillColor: '#2196f3', fillOpacity: 1,
+                                    bubblingMouseEvents: !closer, interactive: closer });
+      if (closer) m.on('click', dirtFinishDraw);
+      dirtDraftLayer.addLayer(m);
+    });
+  } else if (geom) {
+    dirtDraftLayer.addLayer(L.circleMarker(pts[0], { radius: 10, color: '#FFFFFF', weight: 3, fillColor: '#2196f3', fillOpacity: 1, interactive: false }));
+  }
+  el('dirt-finish-btn').disabled = !geom;
+  el('dirt-undo-btn').disabled = !pts.length;
+  el('dirt-redo-btn').disabled = !pts.length;
+  el('dirt-draw-hint').textContent = geom
+    ? (dirtDraw.mode === 'point' ? 'Spot marked. Tap elsewhere to move it, or add details.' : 'Keep adding points, or add details.')
+    : DIRT_HINTS[dirtDraw.mode] || '';
+}
+function dirtFinishDraw() {
+  const geom = dirtDraftGeometry();
+  if (!geom) return;
+  dirtEndDraw();
+  dirtDraftGeom = geom;
+  dirtDraftLayer.clearLayers();
+  if (geom.type === 'Point') {
+    dirtDraftLayer.addLayer(L.circleMarker([geom.coordinates[1], geom.coordinates[0]],
+      { radius: 10, color: '#FFFFFF', weight: 3, fillColor: '#2196f3', fillOpacity: 1, interactive: false }));
+  } else {
+    dirtDraftLayer.addLayer(L.geoJSON(geom, { style: () => ({ color: '#FFFFFF', weight: 2, dashArray: '6 5', fillColor: '#FFFFFF', fillOpacity: .3 }), interactive: false }));
+  }
+  dirtOpenForm(geom);
+}
+
+// ── sheets ──
+function dirtCloseSheets() {
+  ['dirt-form-sheet', 'dirt-view-sheet', 'dirt-history-sheet'].forEach(id => el(id)?.classList.add('hidden'));
+}
+function dirtOpenSheet(id) {
+  dirtCloseSheets();
+  el(id).classList.remove('hidden');
+  el(id).scrollTop = 0;
+}
+
+// New entry form. Date, time and Reported By fill in; Washout and Medium are
+// the defaults. Validation: a pool is required (the list is sorted by pool).
+function dirtOpenForm(geom) {
+  const now = new Date();
+  el('dirt-f-date').value = sprayDateInput(now);
+  el('dirt-f-time').value = sprayTimeInput(now);
+  el('dirt-f-by').value = currentUser?.full_name || currentUser?.username || '';
+  el('dirt-f-severity').innerHTML = DIRT.SEVERITIES.map(s => `<option${s === 'Medium' ? ' selected' : ''}>${s}</option>`).join('');
+  el('dirt-f-type').innerHTML = DIRT.TYPES.map(t => `<option${t === 'Washout' ? ' selected' : ''}>${escHtml(t)}</option>`).join('');
+  el('dirt-f-pool').innerHTML = '<option value="">Select pool…</option>' + DIRT.POOLS.map(p => `<option value="${p}">Pool ${p}</option>`).join('');
+  el('dirt-f-desc').value = '';
+  el('dirt-form-kind').textContent = geom.type === 'Point' ? 'Point' : 'Outline';
+  el('dirt-form-error').classList.add('hidden');
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtRenderFormPhotos();
+  dirtOpenSheet('dirt-form-sheet');
+}
+function dirtRenderFormPhotos() {
+  el('dirt-f-photos').innerHTML = dirtFormPhotos.map((p, i) =>
+    `<div class="dirt-thumb"><img src="${p.url}" alt=""><button type="button" class="dirt-thumb-rm" data-rm="${i}" aria-label="Remove photo">×</button></div>`).join('');
+}
+
+// Hidden file inputs: camera (capture) and library/files. Each call returns the
+// picked files through a one-off callback.
+const dirtCameraInput = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', style: 'display:none' });
+dirtCameraInput.setAttribute('capture', 'environment');
+const dirtLibraryInput = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', multiple: true, style: 'display:none' });
+document.body.append(dirtCameraInput, dirtLibraryInput);
+let _dirtPickCb = null;
+function dirtPickPhotos(source, cb) {
+  _dirtPickCb = cb;
+  (source === 'camera' ? dirtCameraInput : dirtLibraryInput).click();
+}
+[dirtCameraInput, dirtLibraryInput].forEach(inp => inp.addEventListener('change', async () => {
+  const files = [...inp.files];
+  inp.value = '';
+  if (!files.length || !_dirtPickCb) return;
+  const cb = _dirtPickCb;
+  const shrunk = await Promise.all(files.map(dirtShrinkPhoto));
+  cb(shrunk.map(s => ({ ...s, url: URL.createObjectURL(s.blob) })));
+}));
+
+async function dirtSaveNew(e) {
+  e.preventDefault();
+  const err = el('dirt-form-error');
+  err.classList.add('hidden');
+  const pool = el('dirt-f-pool').value;
+  if (!pool) { err.textContent = 'Choose the pool.'; err.classList.remove('hidden'); el('dirt-f-pool').focus(); return; }
+  if (!dirtDraftGeom) return;
+  const item = {
+    key: dirtUuid(), kind: 'create', owner: currentUser?.username, queued_at: new Date().toISOString(),
+    payload: {
+      client_id: null,
+      reported_date: el('dirt-f-date').value || sprayDateInput(new Date()),
+      reported_time: el('dirt-f-time').value || sprayTimeInput(new Date()),
+      reported_by: el('dirt-f-by').value.trim(),
+      severity: el('dirt-f-severity').value,
+      work_type: el('dirt-f-type').value,
+      pool: Number(pool),
+      description: el('dirt-f-desc').value.trim(),
+      geometry: dirtDraftGeom,
+    },
+    photos: dirtFormPhotos.map(p => ({ blob: p.blob, name: p.name, done: false })),
+  };
+  item.payload.client_id = item.key;
+  try {
+    await dirtPendingPut(item);
+  } catch {
+    err.textContent = 'This phone could not save the entry. Try again.';
+    err.classList.remove('hidden');
+    return;
+  }
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtDraftGeom = null;
+  dirtDraftLayer.clearLayers();
+  dirtCloseSheets();
+  dirtPending = await dirtPendingAll();
+  dirtRefresh();
+  showToast(navigator.onLine ? 'Saved' : 'Saved on this phone — it will upload when you have signal', 'success');
+  dirtSync();
+}
+
+function dirtDiscardNew() {
+  if ((el('dirt-f-desc').value.trim() || dirtFormPhotos.length) && !confirm('Discard this entry?')) return;
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtDraftGeom = null;
+  dirtDraftLayer.clearLayers();
+  dirtCloseSheets();
+}
+
+// ── one entry: details, photos, repair (used by the map sheet and the list) ──
+function dirtDetailsHtml(r, { forList = false } = {}) {
+  const photos = (r.photos || []);
+  const before = photos.filter(p => p.kind !== 'after_photo');
+  const after = photos.filter(p => p.kind === 'after_photo');
+  const thumbs = list => `<div class="dirt-thumbs">${list.map(p =>
+    `<button type="button" class="dirt-thumb" data-photo-url="${escHtml(dirtPhotoUrl(p))}" data-photo-name="${escHtml(p.name || '')}"><img src="${escHtml(dirtPhotoUrl(p))}" loading="lazy" alt=""></button>`).join('')}</div>`;
+  const canEdit = forList && !r._pending && dirtCanEdit(r);
+  const sel = (cls, opts, cur) => `<select class="ctrl-select ${cls}">${opts.map(o =>
+    `<option value="${escHtml(String(o.v))}"${String(o.v) === String(cur) ? ' selected' : ''}>${escHtml(o.t)}</option>`).join('')}</select>`;
+  const typeOpts = [...DIRT.TYPES, ...(r.work_type && !DIRT.TYPES.includes(r.work_type) ? [r.work_type] : [])].map(t => ({ v: t, t }));
+  const status = dirtIsOpen(r)
+    ? `<span class="dirt-status open">Open</span>`
+    : `<span class="dirt-status done">Repaired${r.resolved_date ? ' ' + escHtml(dirtFmtDate(r.resolved_date)) : ''}${r.resolved_by_name || r.resolved_by ? ' by ' + escHtml(r.resolved_by_name || r.resolved_by) : ''}</span>`;
+  return `
+    <div class="dirt-detail-grid">
+      <div><span>Reported</span>${escHtml(dirtFmtDate(r.reported_date))}${r.reported_time ? ' · ' + escHtml(r.reported_time) : ''}</div>
+      <div><span>Reported By</span>${escHtml(r.reported_by || r.entered_by_name || r.entered_by || '—')}</div>
+      <div><span>Severity</span>${canEdit ? sel('dirt-e-severity', DIRT.SEVERITIES.map(s => ({ v: s, t: s })), r.severity || 'Medium') : escHtml(r.severity || '—')}</div>
+      <div><span>Work Type</span>${canEdit ? sel('dirt-e-type', typeOpts, r.work_type || '') : escHtml(r.work_type || '—')}</div>
+      <div><span>Pool</span>${canEdit ? sel('dirt-e-pool', DIRT.POOLS.map(p => ({ v: p, t: `Pool ${p}` })), r.pool) : escHtml(r.pool ? `Pool ${r.pool}` : '—')}</div>
+      <div><span>Status</span>${status}</div>
+    </div>
+    <div class="form-group">
+      <label>Description</label>
+      ${canEdit ? `<textarea class="ctrl-textarea dirt-e-desc" rows="2">${escHtml(r.description || '')}</textarea>`
+                : `<div class="dirt-desc">${escHtml(r.description || '—')}</div>`}
+    </div>
+    ${r.location_notes ? `<div class="form-group"><label>Location Notes</label><div class="dirt-desc">${escHtml(r.location_notes)}</div></div>` : ''}
+    ${before.length ? `<div class="form-group"><label>Photos</label>${thumbs(before)}</div>` : ''}
+    ${r._localPhotos ? `<div class="spray-hint">${r._localPhotos} photo${r._localPhotos === 1 ? '' : 's'} waiting to upload</div>` : ''}
+    ${!dirtIsOpen(r) ? `<div class="form-group"><label>Repair Notes</label><div class="dirt-desc">${escHtml(r.resolution_notes || '—')}</div>
+      ${after.length ? thumbs(after) : ''}</div>` : ''}
+    ${r._pending ? `<div class="spray-hint">${r._error ? `Couldn't upload: ${escHtml(r._error)}` : 'Waiting to upload'}</div>` : ''}
+    ${r._pendingRepair ? '<div class="spray-hint">Repair waiting to upload</div>' : ''}
+    ${forList && !r._pending ? `<div class="form-group"><label>Assigned To</label>
+      <select class="ctrl-select dirt-e-assigned">${assigneeSelectOptions(r.assigned_to || '')}</select></div>` : ''}
+    <div class="dirt-repair-area"></div>`;
+}
+
+function dirtActionsHtml(r, { forList = false } = {}) {
+  const btns = [];
+  if (forList && dirtGeom(r)) btns.push(`<button type="button" class="btn btn-secondary btn-sm dirt-a-map">${icon('map-pin')} Map</button>`);
+  if (!r._pending && dirtIsOpen(r)) btns.push('<button type="button" class="btn btn-save btn-sm dirt-a-repair">Mark Repaired</button>');
+  if (!r._pending && !dirtIsOpen(r) && !r._pendingRepair && (r.resolved_by === currentUser?.username || isSupervisorLevel(currentUser?.role))) {
+    btns.push('<button type="button" class="btn btn-secondary btn-sm dirt-a-reopen">Reopen</button>');
+  }
+  if (forList && !r._pending && dirtCanEdit(r)) btns.push('<button type="button" class="btn btn-save btn-sm dirt-a-save">Save Changes</button>');
+  if (r._pending || (forList && dirtCanEdit(r))) btns.push('<button type="button" class="btn btn-danger btn-sm dirt-a-delete">Delete</button>');
+  return `<div class="dirt-actions">${btns.join('')}</div>`;
+}
+
+// Mark Repaired: optional note and optional after photo(s). Saved on the phone
+// first like a new entry, then sent.
+function dirtOpenRepair(container, r) {
+  const area = container.querySelector('.dirt-repair-area');
+  let photos = [];
+  area.innerHTML = `<div class="dirt-repair-box">
+      <div class="form-group">
+        <label>Repair Notes</label>
+        <textarea class="ctrl-textarea dirt-r-notes" rows="2" placeholder="What was done (optional)"></textarea>
+      </div>
+      <div class="form-group">
+        <label>After Photo (optional)</label>
+        <div class="dirt-photo-btns">
+          <button type="button" class="btn btn-secondary btn-sm" data-r-photo="camera">Take Photo</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-r-photo="library">Choose Photo</button>
+        </div>
+        <div class="dirt-thumbs dirt-r-thumbs"></div>
+      </div>
+      <div class="spray-sheet-actions">
+        <button type="button" class="btn btn-secondary dirt-r-cancel">Cancel</button>
+        <button type="button" class="btn btn-save dirt-r-save">Save Repair</button>
+      </div>
+    </div>`;
+  container.querySelector('.dirt-actions')?.classList.add('hidden');
+  const thumbs = () => {
+    area.querySelector('.dirt-r-thumbs').innerHTML = photos.map((p, i) =>
+      `<div class="dirt-thumb"><img src="${p.url}" alt=""><button type="button" class="dirt-thumb-rm" data-rm="${i}" aria-label="Remove photo">×</button></div>`).join('');
+  };
+  area.onclick = ev => {
+    const src = ev.target.closest('[data-r-photo]');
+    if (src) { dirtPickPhotos(src.dataset.rPhoto, added => { photos.push(...added); thumbs(); }); return; }
+    const rm = ev.target.closest('.dirt-thumb-rm');
+    if (rm) { URL.revokeObjectURL(photos[+rm.dataset.rm].url); photos.splice(+rm.dataset.rm, 1); thumbs(); return; }
+    if (ev.target.closest('.dirt-r-cancel')) {
+      photos.forEach(p => URL.revokeObjectURL(p.url));
+      area.innerHTML = '';
+      container.querySelector('.dirt-actions')?.classList.remove('hidden');
+      return;
+    }
+    if (ev.target.closest('.dirt-r-save')) {
+      const item = {
+        key: `repair:${r.issue_id}`, kind: 'repair', owner: currentUser?.username, issue_id: r.issue_id,
+        notes: area.querySelector('.dirt-r-notes').value.trim(), date: sprayDateInput(new Date()),
+        pool: r.pool, queued_at: new Date().toISOString(),
+        photos: photos.map(p => ({ blob: p.blob, name: p.name, done: false })),
+      };
+      dirtPendingPut(item).then(async () => {
+        photos.forEach(p => URL.revokeObjectURL(p.url));
+        dirtPending = await dirtPendingAll();
+        showToast(navigator.onLine ? 'Marked repaired' : 'Repair saved on this phone — it will upload when you have signal', 'success');
+        dirtCloseSheets();
+        dirtRefresh();
+        dirtSync();
+      }).catch(() => showToast('This phone could not save the repair. Try again.', 'error'));
+    }
+  };
+}
+
+// Actions on an entry's details (map sheet or list item). Returns true if handled.
+async function dirtHandleAction(ev, container, r) {
+  const t = ev.target;
+  const photo = t.closest('[data-photo-url]');
+  if (photo) { openAttachmentPreview(photo.dataset.photoUrl, photo.dataset.photoName, false); return true; }
+  if (t.closest('.dirt-a-map')) { dirtShowOnMap(r); return true; }
+  if (t.closest('.dirt-a-repair')) { dirtOpenRepair(container, r); return true; }
+  if (t.closest('.dirt-a-reopen')) {
+    if (!confirm('Reopen this entry? It will show as not repaired.')) return true;
+    try { await api('POST', `/api/dirt-work/${r.issue_id}/reopen`, {}); showToast('Reopened'); dirtCloseSheets(); await dirtLoad(); refreshMaintenanceBadges(); }
+    catch (err) { showToast(err.message, 'error'); }
+    return true;
+  }
+  if (t.closest('.dirt-a-save')) {
+    const btn = t.closest('.dirt-a-save');
+    const restore = beginSave(btn);
+    try {
+      await api('PATCH', `/api/dirt-work/${r.issue_id}`, {
+        severity: container.querySelector('.dirt-e-severity').value,
+        work_type: container.querySelector('.dirt-e-type').value,
+        pool: Number(container.querySelector('.dirt-e-pool').value),
+        description: container.querySelector('.dirt-e-desc').value,
+        assigned_to: container.querySelector('.dirt-e-assigned').value || null,
+      });
+      showToast('Changes saved');
+      await dirtLoad();
+    } catch (err) { showToast(err.message, 'error'); restore(); }
+    return true;
+  }
+  if (t.closest('.dirt-a-delete')) {
+    if (!confirm(`Delete this entry (${dirtTitle(r)})? Its photos are deleted too.`)) return true;
+    try {
+      if (r._pending) await dirtPendingDel(r._key);
+      else await api('DELETE', `/api/dirt-work/${r.issue_id}`);
+      showToast('Deleted');
+      dirtCloseSheets();
+      await dirtLoad();
+      refreshMaintenanceBadges();
+    } catch (err) { showToast(err.message, 'error'); }
+    return true;
+  }
+  return false;
+}
+
+function dirtOpenEntrySheet(r) {
+  el('dirt-view-title').textContent = dirtTitle(r);
+  const body = el('dirt-view-body');
+  body.innerHTML = dirtDetailsHtml(r) + dirtActionsHtml(r);
+  body.onclick = ev => { dirtHandleAction(ev, body, r); };
+  dirtOpenSheet('dirt-view-sheet');
+}
+
+function dirtZoomTo(r) {
+  const g = dirtGeom(r);
+  if (!g || !dirtMap) return;
+  const h = el('dirt-wrap').clientHeight;
+  if (g.type === 'Point') {
+    dirtMap.setView([g.coordinates[1], g.coordinates[0]], Math.max(dirtMap.getZoom(), 17));
+    dirtMap.panBy([0, Math.round(h * .25)]);
+  } else {
+    dirtMap.fitBounds(L.geoJSON(g).getBounds(), { paddingTopLeft: [24, 24], paddingBottomRight: [24, Math.round(h * .6)], maxZoom: 18 });
+  }
+}
+
+// Map popup with just this entry (from the list).
+function dirtShowOnMap(r) {
+  const c = dirtCentre(r);
+  if (!c) return showToast('No location for this entry.', 'error');
+  openLocationModal(c.lat, c.lon, dirtTitle(r), { geometry: dirtGeom(r), color: dirtColor(r) });
+}
+
+// ── history ──
+function dirtRenderHistory() {
+  const list = dirtAllRows().filter(dirtInRange)
+    .sort((a, b) => `${b.reported_date}T${b.reported_time || ''}`.localeCompare(`${a.reported_date}T${a.reported_time || ''}`));
+  const open = list.filter(dirtIsOpen).length;
+  el('dirt-history-summary').textContent = list.length ? `${list.length} entr${list.length === 1 ? 'y' : 'ies'}, ${open} open` : '';
+  const ul = el('dirt-history-list');
+  if (!list.length) { ul.innerHTML = '<li class="placeholder-msg">No dirt work found.</li>'; return; }
+  ul.innerHTML = '';
+  list.forEach(r => {
+    const li = document.createElement('li');
+    li.innerHTML = `<button type="button">
+      <span class="dirt-h-dot" style="background:${dirtColor(r)}"></span>
+      <span class="dirt-h-main">
+        <span class="dirt-h-title"><b>${escHtml(dirtFmtDate(r.reported_date))}</b> · Pool ${escHtml(String(r.pool || '?'))} · ${escHtml(r.work_type || '')}${r.severity ? ` · ${escHtml(r.severity)}` : ''}${r._pending ? ' · waiting to upload' : ''}</span>
+        <span class="dirt-h-desc">${escHtml(r.description || 'No description')}</span>
+      </span>
+    </button>`;
+    li.querySelector('button').addEventListener('click', () => { dirtZoomTo(r); dirtOpenEntrySheet(r); });
+    ul.appendChild(li);
+  });
+}
+
+// ── list ──
+function dirtRenderList() {
+  const body = el('dirt-list-body');
+  el('dirt-list-filter').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.show === dirtPrefs.listShow));
+  const all = dirtAllRows();
+  const show = dirtPrefs.listShow;
+  const rows = all.filter(r => show === 'all' || (show === 'open' ? dirtIsOpen(r) : !dirtIsOpen(r)));
+  if (!rows.length) {
+    body.innerHTML = `<div class="placeholder-msg">No ${show === 'all' ? '' : show + ' '}dirt work found.</div>`;
+    return;
+  }
+  const byPool = new Map();
+  rows.forEach(r => {
+    const k = Number(r.pool) || 99;
+    if (!byPool.has(k)) byPool.set(k, []);
+    byPool.get(k).push(r);
+  });
+  const open = new Set([...body.querySelectorAll('.list-section:not(.collapsed)')].map(s => s.dataset.pool));
+  const expanded = new Set([...body.querySelectorAll('.list-item.expanded')].map(i => i.dataset.key));
+  body.innerHTML = '';
+  [...byPool.keys()].sort((a, b) => a - b).forEach(k => {
+    const items = byPool.get(k).sort((a, b) => (dirtIsOpen(b) - dirtIsOpen(a))
+      || `${b.reported_date}T${b.reported_time || ''}`.localeCompare(`${a.reported_date}T${a.reported_time || ''}`));
+    const openN = items.filter(dirtIsOpen).length;
+    const section = makeCollapsibleSection(`${k === 99 ? 'No Pool' : `Pool ${k}`}${openN ? ` · ${openN} open` : ''}`,
+      items.map(r => dirtListItem(r, expanded)));
+    section.dataset.pool = String(k);
+    if (open.has(String(k)) || (open.size === 0 && byPool.size === 1)) section.classList.remove('collapsed');
+    body.appendChild(section);
+  });
+}
+
+function dirtListItem(r, expanded) {
+  const key = r.issue_id ? `id:${r.issue_id}` : `p:${r._key}`;
+  const div = document.createElement('div');
+  div.className = 'list-item';
+  div.dataset.key = key;
+  const cls = dirtIsOpen(r) ? 'open' : 'done';
+  div.innerHTML = `
+    <div class="list-item-header">
+      <span class="status-dot dirt-dot ${cls}"></span>
+      <span class="list-item-name">${escHtml(r.work_type || 'Dirt Work')}${r.severity ? ` <span class="dirt-sev sev-${escHtml(r.severity.toLowerCase())}">${escHtml(r.severity)}</span>` : ''}</span>
+      <span class="status-badge dirt-badge ${cls}">${escHtml(dirtFmtDate(r.reported_date))}</span>
+      <span class="expand-chevron">&#9660;</span>
+    </div>
+    <div class="list-item-form" style="display:none">
+      ${dirtDetailsHtml(r, { forList: true })}
+      ${dirtActionsHtml(r, { forList: true })}
+    </div>`;
+  const form = div.querySelector('.list-item-form');
+  const toggle = open => { div.classList.toggle('expanded', open); form.style.display = open ? '' : 'none'; };
+  if (expanded.has(key)) toggle(true);
+  div.querySelector('.list-item-header').addEventListener('click', () => toggle(!div.classList.contains('expanded')));
+  form.addEventListener('click', ev => { dirtHandleAction(ev, form, r); });
+  // Assigned To saves on change for anyone (no Save Changes button needed).
+  form.querySelector('.dirt-e-assigned')?.addEventListener('change', async ev => {
+    if (dirtCanEdit(r)) return;   // their Save Changes button sends it
+    try { await api('PATCH', `/api/dirt-work/${r.issue_id}`, { assigned_to: ev.target.value || null }); showToast('Assigned'); r.assigned_to = ev.target.value || null; }
+    catch (err) { showToast(err.message, 'error'); }
+  });
+  return div;
+}
+
+// ── wiring (once) ──
+function dirtWire() {
+  dirtWired = true;
+  document.querySelectorAll('[data-dirt-view]').forEach(b => b.addEventListener('click', () => dirtOpenView(b.dataset.dirtView)));
+  document.querySelectorAll('[data-dirt-mode]').forEach(b => b.addEventListener('click', () => dirtStartDraw(b.dataset.dirtMode)));
+  el('dirt-undo-btn').addEventListener('click', () => { dirtDraw.pts.pop(); dirtUpdateDraft(); });
+  el('dirt-redo-btn').addEventListener('click', () => { dirtDraw.pts = []; dirtUpdateDraft(); });
+  el('dirt-cancel-draw-btn').addEventListener('click', dirtCancelDraw);
+  el('dirt-finish-btn').addEventListener('click', dirtFinishDraw);
+  el('dirt-gps-btn').addEventListener('click', () => {
+    if (!navigator.geolocation) return showToast('This device does not share its location.', 'error');
+    const btn = el('dirt-gps-btn');
+    btn.disabled = true; btn.textContent = 'Finding…';
+    navigator.geolocation.getCurrentPosition(pos => {
+      btn.disabled = false; btn.textContent = 'My Spot';
+      if (dirtDraw.mode !== 'point') return;
+      const ll = dirtShowLocation(pos);
+      dirtDraw.pts = [ll]; dirtUpdateDraft(); dirtMap.panTo(ll);
+      const ft = Math.round(pos.coords.accuracy * 3.28084);
+      if (ft > 30) showToast(`Spot marked. GPS is only accurate to about ${ft} ft here.`, 'warn');
+    }, () => {
+      btn.disabled = false; btn.textContent = 'My Spot';
+      showToast('Could not find your location.', 'error');
+    }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  });
+  el('dirt-locate-btn').addEventListener('click', () => {
+    if (dirtLoc.marker) dirtMap.setView(dirtLoc.marker.getLatLng(), Math.max(dirtMap.getZoom(), 17));
+    else { dirtLoc.centred = false; dirtStartLocation(); }
+  });
+  el('dirt-history-btn').addEventListener('click', () => { dirtRenderHistory(); dirtOpenSheet('dirt-history-sheet'); });
+  el('dirt-history-close').addEventListener('click', dirtCloseSheets);
+  el('dirt-view-close').addEventListener('click', dirtCloseSheets);
+  el('dirt-form').addEventListener('submit', dirtSaveNew);
+  el('dirt-discard-btn').addEventListener('click', dirtDiscardNew);
+  el('dirt-form-sheet').addEventListener('click', ev => {
+    const src = ev.target.closest('[data-dirt-photo]');
+    if (src) { dirtPickPhotos(src.dataset.dirtPhoto, added => { dirtFormPhotos.push(...added); dirtRenderFormPhotos(); }); return; }
+    const rm = ev.target.closest('.dirt-thumb-rm');
+    if (rm) { URL.revokeObjectURL(dirtFormPhotos[+rm.dataset.rm].url); dirtFormPhotos.splice(+rm.dataset.rm, 1); dirtRenderFormPhotos(); }
+  });
+  el('dirt-range').addEventListener('click', e => {
+    const b = e.target.closest('.seg-btn');
+    if (!b) return;
+    el('dirt-range').querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+    dirtPrefs.range = b.dataset.range;
+    el('dirt-custom-row').classList.toggle('hidden', dirtPrefs.range !== 'custom');
+    if (dirtPrefs.range === 'custom' && !dirtPrefs.customFrom && !dirtPrefs.customTo) {
+      const d = new Date(); el('dirt-to').value = dirtPrefs.customTo = sprayDateInput(d);
+      d.setDate(d.getDate() - 30); el('dirt-from').value = dirtPrefs.customFrom = sprayDateInput(d);
+    }
+    dirtSavePrefs(); dirtRender(); dirtRenderHistory();
+  });
+  ['dirt-from', 'dirt-to'].forEach(id => el(id).addEventListener('change', () => {
+    dirtPrefs.customFrom = el('dirt-from').value;
+    dirtPrefs.customTo = el('dirt-to').value;
+    dirtSavePrefs(); dirtRender(); dirtRenderHistory();
+  }));
+  el('dirt-list-filter').addEventListener('click', e => {
+    const b = e.target.closest('.seg-btn');
+    if (!b) return;
+    dirtPrefs.listShow = b.dataset.show;
+    dirtSavePrefs(); dirtRenderList();
+  });
+  // Chip: retry, including entries the server turned down before.
+  document.querySelectorAll('.dirt-sync-chip').forEach(chip => chip.addEventListener('click', async () => {
+    const failed = (await dirtPendingAll()).filter(p => p.error && p.owner === currentUser?.username);
+    for (const p of failed) { delete p.error; await dirtPendingPut(p); }
+    dirtSyncError = null;
+    dirtSync();
+  }));
+  window.addEventListener('online', dirtSync);
+  window.addEventListener('offline', dirtSyncChips);
+  setInterval(dirtSync, DIRT.SYNC_EVERY_MS);
+}
 
 // ── Issue Share / Report ──────────────────────────────────────────────────────
 

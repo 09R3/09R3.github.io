@@ -589,6 +589,20 @@ pool.query(`ALTER TABLE pm_records
   ADD COLUMN IF NOT EXISTS closing_meter NUMERIC`)
   .catch(err => console.error('Migration error (pm_records well_id/closing_meter):', err.message));
 
+// Dirt Work map: what was drawn (GeoJSON Point or Polygon; gps_lat/gps_lon keep
+// the point / outline centre for older screens), severity, when and by whom it
+// was seen, who marked it repaired, and client_id so an entry saved offline and
+// sent twice is only stored once.
+pool.query(`ALTER TABLE dirt_work_issues
+  ADD COLUMN IF NOT EXISTS client_id     UUID,
+  ADD COLUMN IF NOT EXISTS severity      TEXT,
+  ADD COLUMN IF NOT EXISTS reported_time TIME,
+  ADD COLUMN IF NOT EXISTS reported_by   TEXT,
+  ADD COLUMN IF NOT EXISTS geometry      JSONB,
+  ADD COLUMN IF NOT EXISTS resolved_by   TEXT`)
+  .then(() => pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS dirt_work_issues_client_id_key ON dirt_work_issues (client_id)`))
+  .catch(err => console.error('Migration error (dirt_work_issues map columns):', err.message));
+
 pool.query(`ALTER TABLE maintenance_vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'`)
   .catch(err => console.error('Migration error (mv_status):', err.message));
 
@@ -3769,6 +3783,204 @@ app.patch('/api/dirt-work-issues/:id', requireAuth, async (req, res) => {
         gps_lat != null && gps_lon != null,
         gps_lat != null ? parseFloat(gps_lat) : null,
         gps_lon != null ? parseFloat(gps_lon) : null]);
+    res.json({ ok: true });
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Dirt Work (map + list) ────────────────────────────────────────────────────
+// Entries are drawn on the map as a point or an outline. Status is 'open' until
+// someone marks it repaired ('resolved'; older 'in_progress' rows count as open).
+// Anyone signed in can mark an entry repaired or change Assigned To. Editing the
+// details or deleting needs the person who entered it or supervisor level.
+const DIRT_TYPES      = ['Washout', 'Grading/Berm Work', 'Other'];
+const DIRT_SEVERITIES = ['Low', 'Medium', 'High', 'Urgent'];
+const DIRT_UUID_RE    = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// A Point, or a Polygon with one ring, in WGS84. Returns { geometry, lat, lon }
+// (the point, or the outline's average corner) or null if it isn't usable.
+function dirtGeometry(g) {
+  const okPt = c => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
+    && Math.abs(c[0]) <= 180 && Math.abs(c[1]) <= 90;
+  if (!g || typeof g !== 'object') return null;
+  if (g.type === 'Point' && okPt(g.coordinates)) {
+    const [lon, lat] = g.coordinates;
+    return { geometry: { type: 'Point', coordinates: [lon, lat] }, lat, lon };
+  }
+  if (g.type === 'Polygon' && Array.isArray(g.coordinates) && Array.isArray(g.coordinates[0])) {
+    const ring = g.coordinates[0].map(c => [Number(c?.[0]), Number(c?.[1])]);
+    if (!ring.length || ring.length > 1000 || !ring.every(okPt)) return null;
+    const first = ring[0], last = ring[ring.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) ring.push(first);
+    if (ring.length < 4) return null;                    // at least three corners
+    const corners = ring.slice(0, -1);
+    const lon = corners.reduce((t, c) => t + c[0], 0) / corners.length;
+    const lat = corners.reduce((t, c) => t + c[1], 0) / corners.length;
+    return { geometry: { type: 'Polygon', coordinates: [ring] }, lat, lon };
+  }
+  return null;
+}
+
+const DIRT_SELECT = `
+  SELECT dw.issue_id, dw.client_id, dw.pool, dw.work_type, dw.severity, dw.description, dw.location_notes,
+         to_char(dw.reported_date::date, 'YYYY-MM-DD') AS reported_date,
+         to_char(dw.reported_time, 'HH24:MI')          AS reported_time,
+         dw.reported_by, dw.entered_by, eu.full_name AS entered_by_name,
+         dw.assigned_to, dw.status,
+         to_char(dw.resolved_date::date, 'YYYY-MM-DD') AS resolved_date,
+         dw.resolved_by, ru.full_name AS resolved_by_name, dw.resolution_notes,
+         dw.geometry, dw.gps_lat, dw.gps_lon,
+         COALESCE((SELECT json_agg(json_build_object('id', a.attachment_id, 'path', a.rel_path,
+                     'name', a.original_name, 'kind', a.file_type, 'mime', a.mime_type)
+                     ORDER BY a.uploaded_at)
+                   FROM maintenance_attachments a
+                   WHERE a.table_name = 'dirt_work_issues' AND a.record_id = dw.issue_id), '[]'::json) AS photos
+  FROM dirt_work_issues dw
+  LEFT JOIN users eu ON eu.username = dw.entered_by
+  LEFT JOIN users ru ON ru.username = dw.resolved_by`;
+
+const dirtCanEdit = (user, row) => row.entered_by === user.username || SUPERVISOR_ROLES.includes(user.role);
+
+app.get('/api/dirt-work', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(`${DIRT_SELECT}
+      ORDER BY NULLIF(regexp_replace(dw.pool::text, '\\D', '', 'g'), '')::int NULLS LAST,
+               dw.reported_date DESC NULLS LAST, dw.reported_time DESC NULLS LAST, dw.issue_id DESC`);
+    res.json(rows);
+  } catch (err) { handleErr(res, err); }
+});
+
+// Create. Sent again with the same client_id (an offline save retried), the
+// existing entry comes back instead of a duplicate.
+// Required: client_id, pool (1–8) and a point or outline. Type defaults to
+// Washout, severity to Medium, date/time to now, reported by to the user.
+app.post('/api/dirt-work', requireAuth, async (req, res) => {
+  const b = req.body || {};
+  if (!DIRT_UUID_RE.test(b.client_id || '')) return res.status(400).json({ error: 'client_id required' });
+  const poolNum = parseInt(b.pool, 10);
+  if (!(poolNum >= 1 && poolNum <= 8)) return res.status(400).json({ error: 'Choose a pool (1–8)' });
+  const geo = dirtGeometry(b.geometry);
+  if (!geo) return res.status(400).json({ error: 'Mark the spot or outline the area on the map' });
+  const workType = b.work_type == null || b.work_type === '' ? 'Washout' : b.work_type;
+  if (!DIRT_TYPES.includes(workType)) return res.status(400).json({ error: 'Unknown work type' });
+  const severity = b.severity == null || b.severity === '' ? 'Medium' : b.severity;
+  if (!DIRT_SEVERITIES.includes(severity)) return res.status(400).json({ error: 'Unknown severity' });
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.reported_date || '') ? b.reported_date : null;
+  const time = /^\d{2}:\d{2}(:\d{2})?$/.test(b.reported_time || '') ? b.reported_time : null;
+  const description = typeof b.description === 'string' ? b.description.trim().slice(0, 4000) : '';
+  const reportedBy  = String(b.reported_by || req.user.full_name || req.user.username).trim().slice(0, 100);
+  try {
+    const { rows: [prev] } = await pool.query(
+      'SELECT issue_id, entered_by FROM dirt_work_issues WHERE client_id = $1', [b.client_id]);
+    if (prev) {
+      if (prev.entered_by !== req.user.username) return res.status(409).json({ error: 'Duplicate entry id' });
+      return res.json({ issue_id: prev.issue_id, existing: true });
+    }
+    const { rows } = await pool.query(`
+      INSERT INTO dirt_work_issues
+        (client_id, pool, work_type, severity, description, reported_date, reported_time, reported_by,
+         entered_by, status, geometry, gps_lat, gps_lon)
+      VALUES ($1, $2, $3, $4, $5, COALESCE($6::date, CURRENT_DATE), COALESCE($7::time, LOCALTIME(0)), $8,
+              $9, 'open', $10, $11, $12)
+      ON CONFLICT (client_id) DO NOTHING
+      RETURNING issue_id`,
+      [b.client_id, String(poolNum), workType, severity, description || null, date, time, reportedBy,
+       req.user.username, JSON.stringify(geo.geometry), geo.lat, geo.lon]);
+    if (rows[0]) return res.json({ issue_id: rows[0].issue_id });
+    const { rows: [again] } = await pool.query('SELECT issue_id FROM dirt_work_issues WHERE client_id = $1', [b.client_id]);
+    res.json({ issue_id: again.issue_id, existing: true });
+  } catch (err) { handleErr(res, err); }
+});
+
+async function dirtRow(id) {
+  const { rows } = await pool.query(`${DIRT_SELECT} WHERE dw.issue_id = $1`, [id]);
+  return rows[0] || null;
+}
+
+// Mark repaired. Anyone signed in; the note is optional. Already repaired:
+// left as it is (a retried offline repair doesn't overwrite the first).
+app.post('/api/dirt-work/:id/repair', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!(id > 0)) return res.status(400).json({ error: 'Invalid id' });
+  const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 4000) : '';
+  try {
+    const { rowCount } = await pool.query(`
+      UPDATE dirt_work_issues SET status = 'resolved', resolved_date = NOW(), resolved_by = $2,
+             resolution_notes = $3, updated_at = NOW()
+      WHERE issue_id = $1 AND status <> 'resolved'`, [id, req.user.username, notes || null]);
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    res.json({ ...row, already: rowCount === 0 });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Undo a repair: whoever marked it or supervisor level.
+app.post('/api/dirt-work/:id/reopen', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (row.resolved_by !== req.user.username && !SUPERVISOR_ROLES.includes(req.user.role)) {
+      return res.status(403).json({ error: 'Only whoever marked it repaired or a supervisor can reopen it' });
+    }
+    await pool.query(`
+      UPDATE dirt_work_issues SET status = 'open', resolved_date = NULL, resolved_by = NULL,
+             resolution_notes = NULL, updated_at = NOW()
+      WHERE issue_id = $1`, [id]);
+    res.json(await dirtRow(id));
+  } catch (err) { handleErr(res, err); }
+});
+
+// Edit. assigned_to: anyone. pool / type / severity / description: the person
+// who entered it or supervisor level.
+app.patch('/api/dirt-work/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const b = req.body || {};
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    const sets = [], vals = [];
+    const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+    if ('assigned_to' in b) set('assigned_to', b.assigned_to ? String(b.assigned_to).slice(0, 100) : null);
+    const detail = ['pool', 'work_type', 'severity', 'description'].some(k => k in b);
+    if (detail) {
+      if (!dirtCanEdit(req.user, row)) return res.status(403).json({ error: 'Only whoever entered it or a supervisor can change it' });
+      if ('pool' in b) {
+        const p = parseInt(b.pool, 10);
+        if (!(p >= 1 && p <= 8)) return res.status(400).json({ error: 'Choose a pool (1–8)' });
+        set('pool', String(p));
+      }
+      if ('work_type' in b) {
+        // An older entry may keep its original type; new values come from the list.
+        if (!DIRT_TYPES.includes(b.work_type) && b.work_type !== row.work_type) return res.status(400).json({ error: 'Unknown work type' });
+        set('work_type', b.work_type);
+      }
+      if ('severity' in b) {
+        if (!DIRT_SEVERITIES.includes(b.severity)) return res.status(400).json({ error: 'Unknown severity' });
+        set('severity', b.severity);
+      }
+      if ('description' in b) set('description', String(b.description || '').trim().slice(0, 4000) || null);
+    }
+    if (sets.length) {
+      vals.push(id);
+      await pool.query(`UPDATE dirt_work_issues SET ${sets.join(', ')}, updated_at = NOW() WHERE issue_id = $${vals.length}`, vals);
+    }
+    res.json(await dirtRow(id));
+  } catch (err) { handleErr(res, err); }
+});
+
+// Delete an entry and its photos: whoever entered it or supervisor level.
+app.delete('/api/dirt-work/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (!dirtCanEdit(req.user, row)) return res.status(403).json({ error: 'Only whoever entered it or a supervisor can delete it' });
+    const { rows: atts } = await pool.query(
+      `DELETE FROM maintenance_attachments WHERE table_name = 'dirt_work_issues' AND record_id = $1 RETURNING rel_path`, [id]);
+    await pool.query('DELETE FROM dirt_work_issues WHERE issue_id = $1', [id]);
+    for (const a of atts) {
+      try { fs.unlinkSync(path.join(UPLOADS_ROOT, a.rel_path)); } catch { /* already gone */ }
+    }
     res.json({ ok: true });
   } catch (err) { handleErr(res, err); }
 });

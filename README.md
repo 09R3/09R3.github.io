@@ -119,6 +119,39 @@ list and areas as Well Readings):
   `GET /api/pm-records/wells`, `GET /api/pm-records/wells/:wellId`,
   `POST /api/pm-records/wells`.
 
+**Dirt Work** (Maintenance Log → Dirt Work) logs washouts and grading / berm
+work on the canal. It opens on a Map / List chooser.
+- **Map** — same layout as Pesticides → Map. It centres on your location.
+  The range buttons at the top (7d / 30d / 6 mo / Year / All / Custom) only
+  filter *repaired* entries; anything still open always shows. Open entries are
+  red, repaired ones green; Urgent points are drawn larger.
+  - **Point** — tap the spot (or My Spot to use GPS). **Outline** — tap the
+    corners, then tap the first corner or Add Details. Undo Point / Redo /
+    Cancel while drawing.
+  - **Add Details** — date and time (default now), Reported By (your name),
+    Severity (Low / Medium / High / Urgent), Work Type (Washout, Grading/Berm
+    Work, Other), Pool 1–8 (required), description, and photos from the
+    camera or the photo library. Save or Discard.
+  - **History** — the entries in the range with their descriptions; tap one to
+    zoom to it.
+- **List** — every entry grouped by pool, open first. Filter Open / Repaired /
+  All. Expand an entry for its details and photos, a Map button (popup showing
+  just that entry), Assigned To, and **Mark Repaired** with an optional repair
+  note and an optional after photo. Repairs record who and when; whoever marked
+  it (or a supervisor) can Reopen it. The creator or a supervisor can edit the
+  pool / type / severity / description or delete it.
+- **Offline** — new entries, repairs and their photos are kept on the phone
+  (IndexedDB `watermark-dirt`) and upload when the connection returns; the
+  chip by the range buttons shows how many are waiting. Each new entry carries
+  a `client_id` so a retried upload never makes a duplicate.
+- Stored in `dirt_work_issues` (new columns `client_id`, `severity`,
+  `reported_time`, `reported_by`, `geometry` (GeoJSON Point/Polygon),
+  `resolved_by`); photos in `maintenance_attachments` (`file_type` `photo` or
+  `after_photo`). Older fields — In Progress, Action Taken, PO, Cost, Location
+  Notes — are no longer shown but kept. Endpoints: `GET/POST /api/dirt-work`,
+  `PATCH/DELETE /api/dirt-work/:id`, `POST /api/dirt-work/:id/repair`,
+  `POST /api/dirt-work/:id/reopen`.
+
 **SCADA dashboard** — live plant data from InfluxDB over SSE. Plant overview
 cards with pump counts, sensor levels and computed flow; per-plant detail with
 sensor tiles, pump cards and trend charts; multi-tag trends; pump run-hour and
