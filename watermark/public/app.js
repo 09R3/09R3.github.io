@@ -9781,7 +9781,7 @@ const PM_TYPES = {
       { key: 'inspect_leaks', label: 'Inspect for Leaks' },
     ],
   },
-  wells:          { title: 'Wells PM',                stub: true },
+  wells:          { title: 'Wells PM',                customType: 'wells' },   // see WELL_PM
   annual_pp:      { title: 'Annual Pumping Plant PM', stub: true },
 };
 
@@ -9845,11 +9845,12 @@ async function initPMTypePanel(pmType) {
     }
     if (def.customType === 'siphon')       { buildSiphonBreakerPM(pmType, def, contentEl); return; }
     if (def.customType === 'air_compressor') { buildAirCompressorPM(pmType, def, contentEl); return; }
+    if (def.customType === 'wells')        { buildWellsPM(contentEl); return; }
     buildPMTypeStructure(pmType, def, contentEl);
   }
 
   if (!def.stub && !def.customType) await loadPMHistory(pmType, contentEl);
-  if (def.customType) await loadPMHistory(pmType, contentEl);
+  if (def.customType && def.customType !== 'wells') await loadPMHistory(pmType, contentEl);
 }
 
 function buildPMTypeStructure(pmType, def, contentEl) {
@@ -10297,6 +10298,418 @@ function collectChecklist(checklistEl, def, building) {
     }
   });
   return result;
+}
+
+// ── Wells PM (Procedure A-45 Well Site Electrical Maintenance) ────────────────
+// From the A-45 work order. One expandable row per operational well (same list
+// as Well Readings). Each "Initial" on the paper form is a checkbox; Labor and
+// Parts are left out. Semi-annual: green within WELL_PM.cycleDays of the last PM.
+const WELL_PM = {
+  title: 'Wells PM',
+  assignedTo: 'Electrical Controls',
+  task: 'A45-Well Electrical Maint',
+  woType: 'Preventative',
+  procedure: 'Procedure A-45 Well Site Electrical Maintenance',
+  cycleDays: 182,
+  steps: [
+    { key: 's1_pge_service', text: 'Inspect PG&E and electrical service to well - look for open fuses on primary fusing to transformers and check secondary feeder to well switchgear cabinet.',
+      warn: "NOTE: If you have not had training on identifying possible hazards associated with open primary fusing on 3 & 4 wire 3 phase systems, do not proceed until you have done so. Always refer to manufacturer's information of the equipment you are working on for specific maintenance instructions." },
+    { key: 's2_permission', warn: 'Do not start wells unless you have permission to do so from the Cross Valley Canal and Engineering and Ground Water Services. Starting the wells will generate costly PG&E demand charges.' },
+    { key: 's3_clean_exterior', text: 'Clean debris and dirt away from exterior of switchgear and operating compartments of cabinet.',
+      warn: 'Beware of wasp nests and snakes!', note: 'Carry wasp spray with a dielectric rating for the equipment you are servicing. Clean up any wasp spray if used.' },
+    { key: 's4_base_seal', text: 'Inspect seal around base of cabinet, check for rodent intrusion and re-seal as necessary.' },
+    { key: 's5_door_locks', text: 'Verify outside door and locking mechanisms are working properly. Look for water & dirt intrusion.' },
+    { key: 's6_lockout', text: 'Open and lockout 480 volt main breaker to well service cabinet - verify operating mechanism is working properly.' },
+    { key: 's7_verify_dead', text: 'Wearing proper Personal Protective Equipment (PPE) and using a voltmeter, verify that the main circuit breaker is open and that there is no voltage present in the cabinet.' },
+    { key: 's8_interior', text: 'Inspect interior of cabinet and electrical equipment. Insure all guards and shields are in place.',
+      warn: 'NOTE: Some older well control cabinets may not have shields or guards on the utility or line side of the circuit breaker or disconnect device, stay clear of this area unless PG&E has disconnected their service to the cabinet. You must exercise caution and wear proper PPE while working in/on these older cabinets.' },
+    { key: 's9_damage', text: 'Inspect for physical damage, cracked insulation, broken leads, and general overall condition.' },
+    { key: 's10_vacuum', text: 'Vacuum and clean interior of control cabinet.' },
+    { key: 's11_torque', text: 'Using a torque wrench check all bolted and wire connections for proper torque. Refer to the chart for proper values for Grade 5 hardware.',
+      note: "Breaker and electrical apparatus manufacturer's torque values supersede the chart, such as lug, wire, and compression connections.",
+      table: { title: 'Torque, Grade 5 hardware', head: ['Bolt Diameter (in)', 'Torque (lb-ft)'],
+               rows: [['1/4', 6], ['5/16', 11], ['3/8', 20], ['7/16', 32], ['1/2', 48], ['9/16', 70], ['5/8', 96]] } },
+    { key: 's12_mech_starter', text: 'Mechanical Starter Maintenance:', subs: [
+      { key: 's12a_contactors', text: 'Inspect main, reduced voltage and shorting contactors. Clean surface rust from the armature (iron) contact points using a 1" paint scraper, clean small wire brush or suitable device. Be careful not to gouge surfaces and vacuum away loosened particles. This procedure is especially important for A.C. controlled starters - Cutler Hammer RVAT.' },
+      { key: 's12b_pitting', text: 'Inspect electrical contacts for excess pitting and overall condition.' },
+      { key: 's12c_reassemble', text: 'Re-assemble and verify proper operation by closing contactor by hand, check interlock linkages, set screws, and lock nuts.' },
+    ] },
+    { key: 's13_elec_starter', text: 'Electronic Starter Maintenance:', subs: [
+      { key: 's13a_surface', text: 'Under normal maintenance only surface cleaning is required.' },
+    ] },
+    { key: 's14_vacuum_contactor', text: 'Vacuum Contactor Maintenance: Toshiba', subs: [
+      { key: 's14a_manufacturer', text: "Beyond surface cleaning, refer to the manufacturer's information." },
+      { key: 's14b_backup_wrench', text: 'When servicing these units be careful to use a backup wrench when checking bolted connections. These contactor frames are extremely fragile and break easily.' },
+    ] },
+    { key: 's15_elec_tests', text: 'Electrical Tests:', subs: [
+      { key: 's15a_buss_ir', text: 'Perform insulation-resistance tests on each buss/phase section as well as phase to ground.',
+        note: 'Minimum resistance values should be 100 megohms at 1000 vdc for 600-volt rated equipment unless otherwise recommended by manufacturer.', megger: 'buss' },
+      { key: 's15b_motor_ir', text: 'Perform insulation-resistance on motor and feeder, minimum values should be 5 megohms at 1000 vdc at 1 minute - corrected to 40 deg C unless otherwise recommended by manufacturer.', megger: 'motor' },
+    ] },
+    { key: 's16_motor', text: 'Motor inspection:', subs: [
+      { key: 's16a_conduit', text: 'Inspect all conduit and terminal box connections.' },
+      { key: 's16b_vents', text: 'Cooling air vents should be clean and free from debris.' },
+      { key: 's16c_bearing_oil', text: 'Check bearing oil indicators for proper level, note any leaks.' },
+    ], after: 'Note: If line connections on the main disconnect need to be inspected / adjusted, a service disconnection will have to be scheduled with PG&E.' },
+    { key: 's17_completed', text: 'Completed in accordance with A-4 (date and time above).' },
+  ],
+  // Insulation-resistance readings (megohms). Buss: minimum 100 MΩ as read.
+  // Motor & feeder: minimum 5 MΩ after correcting to 40 °C with the multiplier.
+  megger: {
+    buss:  { label: 'Buss / phase sections (MΩ @ 1000 vdc)', min: 100, fields: [
+      ['buss_ab', 'A–B'], ['buss_bc', 'B–C'], ['buss_ca', 'C–A'],
+      ['buss_ag', 'A–G'], ['buss_bg', 'B–G'], ['buss_cg', 'C–G']] },
+    motor: { label: 'Motor & feeder to ground (MΩ @ 1000 vdc, 1 min)', min: 5, corrected: true, fields: [
+      ['motor_ag', 'A–G'], ['motor_bg', 'B–G'], ['motor_cg', 'C–G']] },
+  },
+  // Insulation Resistance Correction Factors (40 °C): [°F, multiplier]
+  correction: [[32, 0.16], [41, 0.20], [50, 0.25], [59, 0.31], [68, 0.40],
+               [77, 0.50], [86, 0.63], [95, 0.79], [104, 1.00]],
+};
+
+// Multiplier for a winding temperature (°F), straight-line between the table's
+// rows; held at the first / last row outside 32–104 °F.
+function wellPMMultiplier(tempF) {
+  const t = WELL_PM.correction;
+  if (tempF == null || !Number.isFinite(tempF)) return null;
+  if (tempF <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) {
+    if (tempF <= t[i][0]) {
+      const [f0, m0] = t[i - 1], [f1, m1] = t[i];
+      return m0 + (m1 - m0) * (tempF - f0) / (f1 - f0);
+    }
+  }
+  return t[t.length - 1][1];
+}
+
+function wellPMShortDate(iso) {
+  if (!iso) return '';
+  const sameYear = String(iso).slice(0, 4) === todayISO().slice(0, 4);
+  return localDateStr(iso, sameYear ? { month: 'short', day: 'numeric' }
+                                    : { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function wellPMTableHtml(tbl) {
+  return `<details class="wpm-ref"><summary>${escHtml(tbl.title)}</summary>
+    <table class="wpm-ref-table"><thead><tr>${tbl.head.map(h => `<th>${escHtml(h)}</th>`).join('')}</tr></thead>
+    <tbody>${tbl.rows.map(r => `<tr>${r.map(c => `<td>${escHtml(String(c))}</td>`).join('')}</tr>`).join('')}</tbody></table>
+  </details>`;
+}
+
+// Megger boxes for one group. prev: { field: { value, date } } from the server.
+// values: a saved record's readings (read-only view) — inputs are disabled then.
+function wellPMMeggerHtml(groupKey, prev = {}, values = null) {
+  const g = WELL_PM.megger[groupKey];
+  const boxes = g.fields.map(([k, label]) => {
+    const p = prev[k];
+    const v = values ? values[k] : null;
+    return `<div class="wpm-meg-box">
+      <label>${escHtml(label)}</label>
+      <input type="number" inputmode="decimal" step="any" min="0" class="ctrl-input wpm-meg-input"
+             data-meg="${k}" placeholder="MΩ" value="${v ?? ''}" ${values ? 'disabled' : ''}>
+      <div class="wpm-meg-prev">${p ? `Prev ${escHtml(String(p.value))} · ${escHtml(wellPMShortDate(p.date))}` : (values ? '' : 'No previous')}</div>
+      ${g.corrected ? `<div class="wpm-meg-corr" data-corr="${k}"></div>` : ''}
+    </div>`;
+  }).join('');
+  let temp = '';
+  if (g.corrected) {
+    const p = prev.temp_f;
+    const v = values ? values.temp_f : null;
+    temp = `<div class="wpm-meg-box wpm-meg-temp">
+      <label>Temp °F</label>
+      <input type="number" inputmode="decimal" step="any" class="ctrl-input wpm-meg-input"
+             data-meg="temp_f" placeholder="°F" value="${v ?? ''}" ${values ? 'disabled' : ''}>
+      <div class="wpm-meg-prev">${p ? `Prev ${escHtml(String(p.value))} · ${escHtml(wellPMShortDate(p.date))}` : (values ? '' : 'No previous')}</div>
+      <div class="wpm-meg-corr" data-corr="mult"></div>
+    </div>`;
+  }
+  return `<div class="wpm-megger" data-meg-group="${groupKey}">
+    <div class="wpm-meg-title">${escHtml(g.label)}</div>
+    <div class="wpm-meg-grid">${boxes}${temp}</div>
+    <div class="wpm-meg-warn hidden"></div>
+  </div>`;
+}
+
+// The checklist itself. items: saved checks (view) or {} (new form).
+function wellPMChecklistHtml(prev = {}, rec = null) {
+  const items = rec?.items || {};
+  const dis = rec ? 'disabled' : '';
+  const box = (key, label) => `<label class="pm-check-row wpm-check">
+      <input type="checkbox" data-wpm="${key}" ${items[key] ? 'checked' : ''} ${dis}>
+      <span>${label}</span>
+    </label>`;
+  const body = s => [
+    s.text ? escHtml(s.text) : '',
+    s.warn ? `<strong>${escHtml(s.warn)}</strong>` : '',
+    s.note ? `<span class="wpm-note">${escHtml(s.note)}</span>` : '',
+  ].filter(Boolean).join(' ');
+  return `<div class="wpm-proc-title">${escHtml(WELL_PM.procedure)}</div>` +
+    WELL_PM.steps.map((s, i) => `<div class="pm-item wpm-step">
+      ${box(s.key, `<b>${i + 1})</b> ${body(s)}`)}
+      ${s.table ? wellPMTableHtml(s.table) : ''}
+      ${(s.subs || []).map(sub => `<div class="wpm-sub">
+        ${box(sub.key, body(sub))}
+        ${sub.megger ? wellPMMeggerHtml(sub.megger, prev, rec ? (rec.megger || {}) : null) : ''}
+      </div>`).join('')}
+      ${s.key === 's15_elec_tests' ? wellPMTableHtml({ title: 'Insulation Resistance Correction Factors (40 °C)',
+          head: ['Temperature °F', 'Multiplier'], rows: WELL_PM.correction.map(([f, m]) => [f, m.toFixed(2)]) }) : ''}
+      ${s.after ? `<div class="wpm-note wpm-after">${escHtml(s.after)}</div>` : ''}
+    </div>`).join('');
+}
+
+// Corrected motor values and below-minimum warnings, live as readings are typed.
+function wellPMUpdateMegger(root) {
+  const num = k => { const v = root.querySelector(`[data-meg="${k}"]`)?.value; return v === '' || v == null ? null : Number(v); };
+  const mult = wellPMMultiplier(num('temp_f'));
+  const multEl = root.querySelector('[data-corr="mult"]');
+  if (multEl) multEl.textContent = mult != null ? `× ${mult.toFixed(2)}` : '';
+  for (const [gk, g] of Object.entries(WELL_PM.megger)) {
+    const low = [];
+    for (const [k, label] of g.fields) {
+      const v = num(k);
+      let eff = v;
+      if (g.corrected) {
+        eff = v != null && mult != null ? v * mult : null;
+        const c = root.querySelector(`[data-corr="${k}"]`);
+        if (c) c.textContent = eff != null ? `@40°C ${eff.toFixed(1)}` : '';
+      }
+      if (eff != null && eff < g.min) low.push(label);
+    }
+    const w = root.querySelector(`[data-meg-group="${gk}"] .wpm-meg-warn`);
+    if (w) {
+      w.classList.toggle('hidden', !low.length);
+      w.textContent = low.length ? `Below ${g.min} MΩ${g.corrected ? ' (corrected)' : ''}: ${low.join(', ')}` : '';
+    }
+  }
+}
+
+function wellPMStatus(w) {
+  const done = w.days_since_pm != null && w.days_since_pm <= WELL_PM.cycleDays;
+  return { cls: done ? 'done' : 'due', badge: w.last_pm_date ? wellPMShortDate(w.last_pm_date) : 'No PM' };
+}
+
+async function buildWellsPM(contentEl) {
+  contentEl.innerHTML = `<h2 class="panel-heading">${escHtml(WELL_PM.title)}</h2>
+    <div class="wpm-list"><div class="placeholder-msg">Loading…</div></div>`;
+  const listEl = contentEl.querySelector('.wpm-list');
+  try {
+    const wells = await api('GET', '/api/pm-records/wells');
+    if (!wells.length) { listEl.innerHTML = '<div class="placeholder-msg">No wells found.</div>'; return; }
+    const byArea = {};
+    wells.forEach(w => { (byArea[w.area || 'Other'] ||= []).push(w); });
+    listEl.innerHTML = '';
+    Object.entries(byArea).forEach(([area, areaWells]) => {
+      const section = makeCollapsibleSection(escHtml(area), areaWells.map(createWellPMItem));
+      if (areaWells.some(w => w.gps_latitude && w.gps_longitude)) {
+        const hdr = section.querySelector('.list-section-header');
+        const mapBtn = document.createElement('button');
+        mapBtn.className = 'btn btn-secondary btn-sm';
+        mapBtn.style.cssText = 'margin-left:auto;margin-right:8px;padding:2px 10px;font-size:0.75rem;flex-shrink:0';
+        mapBtn.innerHTML = `${icon('map')} Map`;
+        mapBtn.addEventListener('click', e => { e.stopPropagation(); openSetMapModal(area, areaWells); });
+        hdr.insertBefore(mapBtn, hdr.querySelector('.section-chevron'));
+      }
+      listEl.appendChild(section);
+    });
+  } catch {
+    listEl.innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+function createWellPMItem(w) {
+  const div = document.createElement('div');
+  div.className = 'list-item';
+  const st = wellPMStatus(w);
+  const hasGPS = w.gps_latitude && w.gps_longitude;
+  div.innerHTML = `
+    <div class="list-item-header">
+      <span class="status-dot ${st.cls}"></span>
+      <span class="list-item-name">${escHtml(w.common_name)}</span>
+      <span class="status-badge ${st.cls}">${escHtml(st.badge)}</span>
+      <span class="expand-chevron">&#9660;</span>
+    </div>
+    <div class="list-item-form" style="display:none">
+      <div class="wpm-wo">
+        <div><span>Equipment No</span>${escHtml(w.common_name)}</div>
+        <div><span>Location</span>${escHtml(w.state_well_number || '—')}</div>
+        <div><span>Task</span>${escHtml(WELL_PM.task)}</div>
+        <div><span>WO Type</span>${escHtml(WELL_PM.woType)}</div>
+        <div><span>Assigned To</span>${escHtml(WELL_PM.assignedTo)}</div>
+      </div>
+      <div class="wpm-when">
+        <div class="form-group"><label>Date</label><input type="date" class="ctrl-input ctrl-input-sm wpm-date"></div>
+        <div class="form-group"><label>Time</label><input type="time" class="ctrl-input ctrl-input-sm wpm-time"></div>
+        <div class="form-group"><label>Operator</label><input type="text" class="ctrl-input wpm-op" maxlength="40"></div>
+        <div class="form-group">
+          <label>Closing Meter</label>
+          <input type="number" inputmode="decimal" step="any" class="ctrl-input wpm-meter" placeholder="Hour meter">
+          <div class="wpm-meg-prev wpm-meter-hint"></div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>WO Notes (previous)</label>
+        <div class="wpm-prev-notes"><div class="placeholder-msg">Loading…</div></div>
+      </div>
+      <div class="wpm-checklist"><div class="placeholder-msg">Loading…</div></div>
+      <div class="form-group" style="margin-top:10px">
+        <label>Notes</label>
+        <textarea class="ctrl-textarea wpm-notes" rows="3" placeholder="Comments for this PM…"></textarea>
+      </div>
+      <div class="lif-error error-msg hidden"></div>
+      <div class="lif-footer">
+        ${hasGPS ? `<button class="btn btn-secondary btn-sm wpm-map-btn">${icon('map-pin')} Map</button>` : ''}
+        <button class="btn btn-secondary btn-sm wpm-hist-btn">${icon('history')} History</button>
+        <button class="btn btn-save wpm-save-btn">Save PM</button>
+      </div>
+    </div>`;
+
+  const q = s => div.querySelector(s);
+  const formEl = q('.list-item-form');
+  let detail = null;   // { records, prev_megger, last_hour_reading } for this well
+
+  async function loadDetail() {
+    try {
+      detail = await api('GET', `/api/pm-records/wells/${w.well_id}`);
+    } catch {
+      q('.wpm-prev-notes').innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+      q('.wpm-checklist').innerHTML = wellPMChecklistHtml({});
+      wellPMUpdateMegger(q('.wpm-checklist'));
+      return;
+    }
+    const withNotes = detail.records.filter(r => r.notes);
+    q('.wpm-prev-notes').innerHTML = withNotes.length
+      ? withNotes.slice(0, 5).map(r => `<div class="wpm-prev-note">
+          <div class="wpm-prev-note-meta">${escHtml(wellPMShortDate(r.completed_date))} · ${escHtml(r.checklist?.operator || r.completed_by_name || '')}</div>
+          <div class="wpm-prev-note-text">${escHtml(r.notes)}</div></div>`).join('')
+      : '<div class="placeholder-msg">No previous notes found.</div>';
+    const hr = detail.last_hour_reading;
+    q('.wpm-meter-hint').textContent = hr ? `Last hour reading ${hr.hour_reading} · ${wellPMShortDate(hr.reading_date)}` : '';
+    // Keep anything already checked/typed if the panel was reloaded mid-entry.
+    if (!q('.wpm-checklist [data-wpm]')) {
+      q('.wpm-checklist').innerHTML = wellPMChecklistHtml(detail.prev_megger || {});
+      wellPMUpdateMegger(q('.wpm-checklist'));
+    }
+  }
+
+  q('.wpm-checklist').addEventListener('input', e => {
+    if (e.target.matches('[data-meg]')) wellPMUpdateMegger(q('.wpm-checklist'));
+  });
+
+  q('.list-item-header').addEventListener('click', () => {
+    const open = div.classList.toggle('expanded');
+    formEl.style.display = open ? '' : 'none';
+    if (!open) return;
+    // Date/time are when the well is opened; Operator defaults to the signed-in user.
+    q('.wpm-date').value = todayISO();
+    q('.wpm-time').value = nowHHMM();
+    if (!q('.wpm-op').value) q('.wpm-op').value = currentUser?.initials || currentUser?.username || '';
+    if (!detail) loadDetail();
+  });
+
+  q('.wpm-map-btn')?.addEventListener('click', e => {
+    e.stopPropagation();
+    openLocationModal(w.gps_latitude, w.gps_longitude, w.common_name);
+  });
+
+  q('.wpm-hist-btn').addEventListener('click', async e => {
+    e.stopPropagation();
+    if (!detail) await loadDetail();
+    openWellPMHistory(w, detail?.records || []);
+  });
+
+  // Validation: at least one step checked or a note (mirrored by the server).
+  q('.wpm-save-btn').addEventListener('click', async e => {
+    e.stopPropagation();
+    const errEl = q('.lif-error');
+    errEl.classList.add('hidden');
+    const items = {};
+    div.querySelectorAll('[data-wpm]').forEach(cb => { items[cb.dataset.wpm] = cb.checked; });
+    const megger = {};
+    div.querySelectorAll('[data-meg]').forEach(inp => { if (inp.value !== '') megger[inp.dataset.meg] = Number(inp.value); });
+    const notes = q('.wpm-notes').value.trim();
+    if (!Object.values(items).some(Boolean) && !notes) {
+      errEl.textContent = 'Check at least one step or enter a note.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const body = {
+      well_id: w.well_id,
+      completed_date: q('.wpm-date').value,
+      completed_time: q('.wpm-time').value,
+      operator: q('.wpm-op').value.trim(),
+      closing_meter: q('.wpm-meter').value === '' ? null : Number(q('.wpm-meter').value),
+      items, megger, notes,
+    };
+    const restore = beginSave(q('.wpm-save-btn'));
+    try {
+      const r = await api('POST', '/api/pm-records/wells', body, `Well PM — ${w.common_name}`);
+      showToast(r.queued ? 'Saved offline — will sync when back online' : 'Well PM saved');
+      // Update the row's status, clear the form, collapse.
+      const d = body.completed_date || todayISO();
+      w.last_pm_date = d;
+      w.days_since_pm = Math.round((Date.parse(todayISO()) - Date.parse(d)) / 86400000);
+      const st = wellPMStatus(w);
+      q('.status-dot').className = `status-dot ${st.cls}`;
+      const badge = q('.status-badge');
+      badge.className = `status-badge ${st.cls}`;
+      badge.textContent = st.badge;
+      q('.wpm-notes').value = '';
+      q('.wpm-meter').value = '';
+      q('.wpm-checklist').innerHTML = '<div class="placeholder-msg">Loading…</div>';
+      detail = null;
+      div.classList.remove('expanded');
+      formEl.style.display = 'none';
+      loadPMLastCompleted();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      restore();
+    }
+  });
+
+  return div;
+}
+
+function openWellPMHistory(w, records) {
+  el('pm-view-modal-title').textContent = `${w.common_name} — Wells PM`;
+  const body = el('pm-view-modal-body');
+  if (!records.length) {
+    body.innerHTML = '<div class="placeholder-msg">No PM records found.</div>';
+  } else {
+    const total = WELL_PM.steps.reduce((n, s) => n + 1 + (s.subs?.length || 0), 0);
+    body.innerHTML = records.map((r, i) => {
+      const checked = Object.values(r.checklist?.items || {}).filter(Boolean).length;
+      return `<div class="pm-history-item">
+        <div class="pm-history-header">
+          <span class="pm-history-date">${escHtml(wellPMShortDate(r.completed_date))}${r.completed_time ? ' · ' + escHtml(r.completed_time) : ''}</span>
+          <span class="pm-history-loc">${escHtml(r.checklist?.operator || r.completed_by_name || '')}</span>
+        </div>
+        <div class="pm-history-meta">${checked}/${total} items${r.closing_meter != null ? ` · Meter ${escHtml(String(r.closing_meter))}` : ''}${r.notes ? ' · ' + escHtml(r.notes) : ''}</div>
+        <div class="pm-history-actions"><button class="btn btn-secondary btn-xs" data-wpm-view="${i}">View</button></div>
+      </div>`;
+    }).join('');
+    body.querySelectorAll('[data-wpm-view]').forEach(btn =>
+      btn.addEventListener('click', () => showWellPMRecord(w, records[+btn.dataset.wpmView])));
+  }
+  el('pm-view-modal').classList.remove('hidden');
+}
+
+function showWellPMRecord(w, r) {
+  const cl = r.checklist || {};
+  el('pm-view-modal-title').textContent = `${w.common_name} — Wells PM`;
+  const body = el('pm-view-modal-body');
+  body.innerHTML = `
+    <div class="pm-view-meta">
+      <span>${escHtml(w.common_name)}${w.state_well_number ? ' · ' + escHtml(w.state_well_number) : ''}</span>
+      <span>${escHtml(localDateStr(r.completed_date, { month: 'long', day: 'numeric', year: 'numeric' }))}${r.completed_time ? ' · ' + escHtml(r.completed_time) : ''}</span>
+      <span>${escHtml(cl.operator || '')}${r.completed_by_name ? ` (${escHtml(r.completed_by_name)})` : ''}</span>
+      ${r.closing_meter != null ? `<span>Closing meter: ${escHtml(String(r.closing_meter))}</span>` : ''}
+    </div>
+    <div class="pm-view-list wpm-checklist">${wellPMChecklistHtml({}, cl)}</div>
+    ${r.notes ? `<div class="pm-view-notes"><strong>Notes:</strong> ${escHtml(r.notes)}</div>` : ''}`;
+  wellPMUpdateMegger(body.querySelector('.wpm-checklist'));
+  el('pm-view-modal').classList.remove('hidden');
 }
 
 // ── PM History ────────────────────────────────────────────────────────────────

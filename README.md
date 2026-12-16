@@ -94,6 +94,31 @@ building / equipment / canal / dirt-work issue tracking, PM records and
 checklists, and equipment swaps. Records carry status (open → in progress →
 resolved), cost, PO number, and photo/invoice attachments.
 
+**Wells PM** (Maintenance Log → PM Records → Wells) is Procedure A-45 Well Site
+Electrical Maintenance as a checklist, one row per operational well (the same
+list and areas as Well Readings):
+- Dot + badge: green with the date of the last PM if it was within 182 days
+  (semi-annual), yellow otherwise ("No PM" if never done).
+- Opening a well fills Date, Time and Operator (your initials). The header
+  shows Equipment No (common name), Location (state well number), Task, WO
+  Type and Assigned To. Closing Meter is optional and shows the well's last
+  hour reading as a guide.
+- WO Notes shows the last five notes from earlier PMs on that well; new notes
+  go in the box at the bottom.
+- Each "Initial" on the paper form is a checkbox. Labor and Parts are left out.
+  The torque and 40 °C correction tables open under steps 11 and 15.
+- Step 15 has megger boxes (MΩ): six buss/phase readings (minimum 100 MΩ as
+  read) and motor & feeder A/B/C-to-ground with a temperature (minimum 5 MΩ
+  after the correction multiplier, interpolated from the table). Each box shows
+  the well's previous reading and its date; low readings are flagged in red.
+- Saving needs at least one step checked or a note (checked on the server too).
+  Works offline (queued). History lists the well's PMs; View shows the full
+  checklist read-only.
+- Stored in `pm_records` (`pm_type = 'wells'`, plus `well_id` and
+  `closing_meter`); `checklist` is `{ operator, items, megger }`. Endpoints:
+  `GET /api/pm-records/wells`, `GET /api/pm-records/wells/:wellId`,
+  `POST /api/pm-records/wells`.
+
 **SCADA dashboard** — live plant data from InfluxDB over SSE. Plant overview
 cards with pump counts, sensor levels and computed flow; per-plant detail with
 sensor tiles, pump cards and trend charts; multi-tag trends; pump run-hour and

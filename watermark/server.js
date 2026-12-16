@@ -581,6 +581,14 @@ pool.query(`ALTER TABLE readings_canal
   ADD COLUMN IF NOT EXISTS adjusted_note TEXT`)
   .catch(err => console.error('Migration error (canal adjusted_by/date/time/note):', err.message));
 
+// Wells PM (Procedure A-45 Well Site Electrical Maintenance): one record per
+// well, so pm_records gets the well and the closing meter. building also holds
+// the well's common name so the generic PM history lists still read it.
+pool.query(`ALTER TABLE pm_records
+  ADD COLUMN IF NOT EXISTS well_id       INTEGER REFERENCES wells(well_id),
+  ADD COLUMN IF NOT EXISTS closing_meter NUMERIC`)
+  .catch(err => console.error('Migration error (pm_records well_id/closing_meter):', err.message));
+
 pool.query(`ALTER TABLE maintenance_vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'`)
   .catch(err => console.error('Migration error (mv_status):', err.message));
 
@@ -7543,12 +7551,132 @@ app.get('/api/pm-records', requireAuth, async (req, res) => {
 app.post('/api/pm-records', requireAuth, async (req, res) => {
   const { pm_type, building, checklist, notes } = req.body;
   if (!pm_type || !checklist) return res.status(400).json({ error: 'pm_type and checklist required' });
+  // Wells PM records carry a well and are checked by POST /api/pm-records/wells.
+  if (pm_type === 'wells') return res.status(400).json({ error: 'Use /api/pm-records/wells for Wells PM' });
   try {
     const { rows } = await pool.query(
       `INSERT INTO pm_records (pm_type, building, completed_by, checklist, notes)
        VALUES ($1, $2, $3, $4, $5) RETURNING *`,
       [pm_type, building || null, req.user.user_id, JSON.stringify(checklist), notes || null]
     );
+    res.json(rows[0]);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// ── Wells PM (Procedure A-45 Well Site Electrical Maintenance) ───────────────
+// Semi-annual. The checklist is stored in pm_records.checklist as
+//   { operator, items: { step_key: true|false }, megger: { field: number } }
+// Megger fields are fixed here; anything else in the request is dropped.
+const WELL_PM_MEGGER_KEYS = ['buss_ab', 'buss_bc', 'buss_ca', 'buss_ag', 'buss_bg', 'buss_cg',
+                             'motor_ag', 'motor_bg', 'motor_cg', 'temp_f'];
+
+// Operational wells (the Well Readings list) with each one's last Wells PM.
+app.get('/api/pm-records/wells', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT w.well_id, w.common_name, w.state_well_number, w.area,
+             w.gps_latitude, w.gps_longitude,
+             p.pm_id AS last_pm_id,
+             to_char(p.completed_date, 'YYYY-MM-DD') AS last_pm_date,
+             (CURRENT_DATE - p.completed_date) AS days_since_pm
+      FROM wells w
+      LEFT JOIN LATERAL (
+        SELECT pm_id, completed_date FROM pm_records
+        WHERE pm_type = 'wells' AND well_id = w.well_id
+        ORDER BY completed_date DESC, completed_time DESC NULLS LAST, pm_id DESC
+        LIMIT 1
+      ) p ON true
+      WHERE LOWER(w.well_type) LIKE '%operational%'
+        AND (LOWER(w.status) NOT IN ('inactive','removed') OR w.status IS NULL)
+      ORDER BY w.discharge_pool NULLS LAST, w.common_name
+    `);
+    res.json(rows);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// One well's Wells PM history (newest first), plus what the form shows from it:
+// the latest megger value and date for each field, and the last hour reading.
+app.get('/api/pm-records/wells/:wellId', requireAuth, async (req, res) => {
+  const wellId = parseInt(req.params.wellId, 10);
+  if (!Number.isInteger(wellId) || wellId < 1) return res.status(400).json({ error: 'Invalid well' });
+  try {
+    const { rows: records } = await pool.query(`
+      SELECT p.pm_id, p.pm_type, p.building, p.well_id,
+             to_char(p.completed_date, 'YYYY-MM-DD') AS completed_date,
+             to_char(p.completed_time, 'HH24:MI')    AS completed_time,
+             u.full_name AS completed_by_name, p.checklist, p.notes, p.closing_meter
+      FROM pm_records p
+      LEFT JOIN users u ON u.user_id = p.completed_by
+      WHERE p.pm_type = 'wells' AND p.well_id = $1
+      ORDER BY p.completed_date DESC, p.completed_time DESC NULLS LAST, p.pm_id DESC
+      LIMIT 50`, [wellId]);
+    const prev_megger = {};
+    for (const r of records) {
+      const m = r.checklist?.megger || {};
+      for (const k of WELL_PM_MEGGER_KEYS) {
+        if (prev_megger[k] || m[k] == null || m[k] === '') continue;
+        prev_megger[k] = { value: Number(m[k]), date: r.completed_date };
+      }
+    }
+    const { rows: [hr] } = await pool.query(`
+      SELECT hour_reading, to_char(reading_date, 'YYYY-MM-DD') AS reading_date
+      FROM readings_well WHERE well_id = $1 AND hour_reading IS NOT NULL
+      ORDER BY reading_date DESC, reading_time DESC NULLS LAST LIMIT 1`, [wellId]);
+    res.json({ records, prev_megger, last_hour_reading: hr || null });
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// Save a Wells PM. Date/time/operator default to now and the signed-in user;
+// completed_by is always the signed-in user.
+app.post('/api/pm-records/wells', requireAuth, async (req, res) => {
+  const b = req.body || {};
+  const wellId = parseInt(b.well_id, 10);
+  if (!Number.isInteger(wellId) || wellId < 1) return res.status(400).json({ error: 'well_id required' });
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.completed_date || '') ? b.completed_date : null;
+  const time = /^\d{2}:\d{2}(:\d{2})?$/.test(b.completed_time || '') ? b.completed_time : null;
+  let meter = null;
+  if (b.closing_meter != null && b.closing_meter !== '') {
+    meter = Number(b.closing_meter);
+    if (!Number.isFinite(meter)) return res.status(400).json({ error: 'Closing meter must be a number' });
+  }
+  const items = {};
+  if (b.items && typeof b.items === 'object' && !Array.isArray(b.items)) {
+    for (const [k, v] of Object.entries(b.items).slice(0, 60)) {
+      if (/^[a-z0-9_]{1,40}$/.test(k)) items[k] = v === true;
+    }
+  }
+  const megger = {};
+  if (b.megger && typeof b.megger === 'object') {
+    for (const k of WELL_PM_MEGGER_KEYS) {
+      const v = b.megger[k];
+      if (v == null || v === '') continue;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return res.status(400).json({ error: 'Megger readings must be numbers' });
+      megger[k] = n;
+    }
+  }
+  const notes = typeof b.notes === 'string' ? b.notes.trim() : '';
+  // Something has to be recorded: at least one step checked, or a note.
+  if (!Object.values(items).some(Boolean) && !notes) {
+    return res.status(400).json({ error: 'Check at least one step or enter a note' });
+  }
+  const operator = String(b.operator || req.user.initials || req.user.username || '').trim().slice(0, 40);
+  try {
+    const { rows: [well] } = await pool.query('SELECT common_name FROM wells WHERE well_id = $1', [wellId]);
+    if (!well) return res.status(404).json({ error: 'Well not found' });
+    const { rows } = await pool.query(
+      `INSERT INTO pm_records (pm_type, building, well_id, completed_date, completed_time,
+                               completed_by, checklist, notes, closing_meter)
+       VALUES ('wells', $1, $2, COALESCE($3::date, CURRENT_DATE), COALESCE($4::time, LOCALTIME(0)),
+               $5, $6, $7, $8) RETURNING pm_id, to_char(completed_date, 'YYYY-MM-DD') AS completed_date`,
+      [well.common_name, wellId, date, time, req.user.user_id,
+       JSON.stringify({ operator, items, megger }), notes || null, meter]);
     res.json(rows[0]);
   } catch (err) {
     handleErr(res, err);
