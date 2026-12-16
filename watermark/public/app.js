@@ -2127,19 +2127,26 @@ function createReadingRow({ type, id, label, prev, prevDate, prevNotes, unit, de
     </div>
   `;
 
-  // Auto-calculate difference
+  // Auto-calculate difference. The Diff box turns red (background) when the
+  // meter went backwards, or an hour meter (pump / compressor) gained more than
+  // 24 hours — a cue to double-check before saving; it doesn't block the save.
   const currentInput = row.querySelector('.rr-current');
   const diffInput    = row.querySelector('.rr-diff');
+  const isHourMeter  = type === 'pump' || type === 'compressor';
 
   currentInput.addEventListener('input', () => {
     const cur = parseFloat(currentInput.value);
     if (!isNaN(cur) && prevVal != null) {
       const diff = cur - prevVal;
       diffInput.value = (diff >= 0 ? '+' : '') + diff.toFixed(decimals);
-      diffInput.classList.toggle('neg', diff < 0);
+      const bad = diff < 0 || (isHourMeter && diff > 24);
+      diffInput.classList.toggle('rr-bad', bad);
+      diffInput.title = diff < 0 ? 'Lower than the previous reading'
+                      : bad ? 'More than 24 hours since the previous reading' : '';
     } else {
       diffInput.value = '';
-      diffInput.classList.remove('neg');
+      diffInput.classList.remove('rr-bad');
+      diffInput.title = '';
     }
   });
 

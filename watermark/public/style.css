@@ -733,7 +733,10 @@ input[type="date"].ctrl-input { min-height: 44px; }
 .rr-input:focus  { border-color: var(--accent); }
 .rr-input.calc   { color: var(--text-dim); background: var(--bg); cursor: default; }
 .rr-input.prev   { color: var(--text-dim); background: var(--bg); cursor: default; }
-.rr-input.neg    { color: var(--red-light); }
+/* Pumping Plant Diff box: went backwards, or an hour meter gained > 24 h.
+   Red box, normal text colour for the theme. */
+.rr-input.rr-bad { color: var(--text); background: #8e2424; border-color: var(--red-light); font-weight: 600; }
+[data-theme="light"] .rr-input.rr-bad { background: #f6c1c1; border-color: var(--red); }
 
 .rr-notes-wrap {
   flex: 1;
