@@ -1707,10 +1707,14 @@ el('att-preview-download').addEventListener('click', () => {
   const { url, name, isPdf } = _attPreviewCurrent;
   if (isPdf) {
     window.open(url, '_blank');
-  } else {
-    const a = document.createElement('a');
-    a.href = url; a.download = name; a.click();
+    return;
   }
+  // Fetched into a blob so it saves under its own name (also works for photos
+  // still waiting to upload, which are blob: URLs)
+  fetch(url, { credentials: 'same-origin' })
+    .then(r => { if (!r.ok) throw new Error(); return r.blob(); })
+    .then(blob => downloadBlob(blob, name))
+    .catch(() => showToast('Download failed', 'error'));
 });
 
 const HIST_PAGE = 10;   // rows shown initially, and added per "Load More"
