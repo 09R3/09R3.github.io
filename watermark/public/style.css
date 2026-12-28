@@ -4792,3 +4792,5 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .sca-step-btns { display: flex; gap: 4px; flex-shrink: 0; }
 .sca-step-btns .btn { min-width: 36px; min-height: 36px; padding: 4px 8px; }
 #settings-panel-scada-alarms .btn-sm { min-height: 40px; }
+.sca-acct-grid .sca-label { margin: 0; font-size: 0.75rem; color: var(--text-dim); font-weight: 600; }
+.sca-acct-grid .sca-label .ctrl-input { margin-top: 3px; width: 100%; }

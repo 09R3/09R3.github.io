@@ -173,6 +173,15 @@ SCADA Alarms) send Pushover messages when a plant needs attention:
   clears anything. Every pump's `MTR.Cntrl.Fail` and each side's `Skid.Fail`
   alarm as soon as they turn true. An alarm stays open until its condition
   clears; it won't fire again until then.
+- **Lost Communication** (on/off and minutes in Settings, default on at 15
+  min) — fires when a plant side (1A, 1B …) has sent no data on any of its
+  alarm tags for that long. If every plant goes quiet at once (InfluxDB or the
+  PLC pollers down, or the InfluxDB query failing), one "All plants" alarm is
+  sent instead of a dozen (single-side alarms already open stay open). When
+  that outage ends, sides still silent get a 2-minute grace period before
+  their own alarms, since the pollers come back a few seconds apart. A side
+  that is already silent when the server starts alarms that many minutes
+  after the restart. It clears as soon as data comes back.
 - **Acknowledging** happens in WaterMark only (anyone with SCADA access; who
   and when is saved). Pushover's own acknowledge feature is not used. Messages
   go out at Pushover priority 1 (high), which skips the person's Pushover quiet
@@ -185,9 +194,10 @@ SCADA Alarms) send Pushover messages when a plant needs attention:
   the tab, but sends nothing — alarms raised while off are never paged later),
   the Pushover app token (or `PUSHOVER_APP_TOKEN` in `.env`, which takes
   priority), an optional WaterMark address added to each message as a link,
-  the Pushover accounts (name, user or group key, optional device, with Send
-  Test), and the call order (reorder with the arrows; the waits stay with
-  their position).
+  the Pushover accounts (nickname, user or group key, optional device, with
+  Send Test), the call order (reorder with the arrows; each step after the
+  first has its own wait in minutes, which stays with its position), and the
+  lost communication switch and minutes.
 - The tab lists open / unacknowledged alarms (Acknowledge, Acknowledge All) and
   the last 100 alarms with who was messaged, any Pushover error, and who
   acknowledged. The Alarms tab shows a red count of unacknowledged alarms.

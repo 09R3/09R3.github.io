@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.68</div>
+      <div class="login-version">v 3.69</div>
     </div>
   </div>
 </div>
@@ -2336,6 +2336,17 @@
             <p class="sca-hint">Added to each message as a link, so a tap opens WaterMark to acknowledge.</p>
           </div>
           <div class="settings-card settings-pad">
+            <div class="sum-set-head">Lost communication</div>
+            <label class="ui-switch">
+              <input type="checkbox" id="sca-comm-enabled" role="switch">
+              <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+              <span class="ui-switch-label">Alarm when a plant stops sending data</span>
+            </label>
+            <div class="sum-set-row"><label for="sca-comm-min">Alarm after no data for</label>
+              <span class="sum-set-in"><input type="number" id="sca-comm-min" class="ctrl-input ctrl-input-sm" min="5" max="240" step="1" inputmode="numeric"><span class="sum-unit">min</span></span></div>
+            <p class="sca-hint">Checked for each plant side (1A, 1B …). If every plant goes quiet at once (InfluxDB or the pollers down), one "All plants" alarm is sent instead.</p>
+          </div>
+          <div class="settings-card settings-pad">
             <div class="sum-set-head">Pushover accounts</div>
             <p class="sca-hint">Each person's user key is on their Pushover app's main screen (or pushover.net). A group key works too.</p>
             <div id="sca-accounts"></div>
@@ -2343,7 +2354,7 @@
           </div>
           <div class="settings-card settings-pad">
             <div class="sum-set-head">Call order</div>
-            <p class="sca-hint">Step 1 gets the alarm at once. Each next step is called after its wait if no one has acknowledged it, and everyone before it gets the alarm again.</p>
+            <p class="sca-hint">Step 1 gets the alarm at once. Set how many minutes each next step waits after the one before it; if no one has acknowledged by then, that person is added and everyone before them gets the alarm again.</p>
             <div id="sca-steps"></div>
             <button type="button" class="btn btn-secondary btn-sm" id="sca-add-step">+ Add Step</button>
             <div class="sum-set-row" style="margin-top:10px"><label for="sca-repeat">Then repeat to everyone every (0 = don't)</label>
@@ -2409,7 +2420,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.68</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.69</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>

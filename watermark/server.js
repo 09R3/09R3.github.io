@@ -528,6 +528,10 @@ const pool = new Pool({
   connectionTimeoutMillis: 5000,
   max: 10,
 });
+// An idle connection dropping (Postgres restarted, network blip) emits 'error'
+// on the pool; without a listener that crashes the whole server — including the
+// SCADA alarm monitor. The pool discards that client and reconnects on demand.
+pool.on('error', err => console.error('PostgreSQL idle connection error:', err.message));
 
 // Reading timestamps are stored as DATE + TIME WITHOUT TIME ZONE (Pacific local
 // time). Set session timezone on every connection so PostgreSQL interprets those
@@ -9597,7 +9601,8 @@ const scadaAlarmNum = v => (v == null || v === '' || !isFinite(Number(v)) ? 0 : 
 
 // Settings (cached; saving clears the cache)
 let _scadaAlarmCfg = null;
-const SCADA_ALARM_DEFAULTS = { enabled: false, accounts: [], steps: [], repeat_min: 15, app_url: '' };
+const SCADA_ALARM_DEFAULTS = { enabled: false, accounts: [], steps: [], repeat_min: 15, app_url: '',
+  comm_enabled: true, comm_min: 15 };
 async function scadaAlarmSettings() {
   if (_scadaAlarmCfg) return _scadaAlarmCfg;
   const { rows } = await pool.query(`SELECT key, value FROM app_settings WHERE key = ANY($1)`,
@@ -9666,6 +9671,15 @@ async function scadaAlarmNotify(row, k, cfg) {
 }
 
 const scadaAlarmPending = new Map();   // alarm_key → ms the condition was first seen
+// Lost communication: the newest data time seen per plant side (any of its
+// alarm tags). Starts at server start, so a side that is already silent at boot
+// alarms comm_min after the restart rather than at once. When every side is
+// silent (InfluxDB or the pollers down) one "all plants" alarm is raised
+// instead of one per side.
+const SCADA_BOOT_MS = Date.now();
+const scadaLastSeen = new Map();       // site_id → ms of its newest value
+let scadaAllLostAt = 0;                // last tick every side was silent
+const SCADA_COMM_RECOVER_MS = 120000;  // after an all-plants outage, wait this long before alarming single sides
 let _scadaAlarmBusy = false;
 async function scadaAlarmTick() {
   if (_scadaAlarmBusy || !SCADA_CONFIG || !getInfluxQuery()) return;
@@ -9683,7 +9697,9 @@ async function scadaAlarmTick() {
       for (const pump of s.pumps) tags.push(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
       tags.push(`${s.influxSite}.Skid.Fail`);
     }
-    const cur = await scadaGetCurrent(tags);
+    let cur = {};
+    try { cur = await scadaGetCurrent(tags); }
+    catch (e) { console.warn('SCADA alarm check: InfluxDB query failed —', e.message); }   // counts as no data
     const val = t => (cur[t] && cur[t].v != null && isFinite(Number(cur[t].v)) ? Number(cur[t].v) : null);
     const fmt = (v, unit) => `${unit === '°F' ? Math.round(v) : Number(v).toFixed(2)} ${unit}`;
     for (const plant of plants) for (const s of plant.sides) {
@@ -9714,6 +9730,39 @@ async function scadaAlarmTick() {
         label: 'Skid Fail', value: sv, setpoint: null, delay: 0, active: sv == null ? null : sv >= 0.5,
         message: `${plantName} — Skid.Fail is on.` });
     }
+
+    // Lost communication (Settings → SCADA Alarms: on/off and minutes)
+    const commMs = (Number(cfg.comm_min) || 15) * 60000;
+    const sides = plants.flatMap(pl => pl.sides.map(s => ({ ...s, plantName: `PP ${pl.num}${s.side}` })));
+    const lost = [];
+    for (const s of sides) {
+      const prefix = `${s.influxSite}.`;
+      const newest = Math.max(SCADA_BOOT_MS, scadaLastSeen.get(s.site_id) || 0,
+        ...Object.entries(cur).filter(([t]) => t.startsWith(prefix)).map(([, o]) => Number(o.t) || 0));
+      scadaLastSeen.set(s.site_id, newest);
+      if (Date.now() - newest >= commMs) lost.push({ s, newest });
+    }
+    const allLost = sides.length > 1 && lost.length === sides.length;
+    const ago = ms => new Date(ms).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const commOn = cfg.comm_enabled !== false;
+    if (allLost) scadaAllLostAt = Date.now();
+    const recovering = Date.now() - scadaAllLostAt < SCADA_COMM_RECOVER_MS;
+    for (const s of sides) {
+      const l = lost.find(x => x.s.site_id === s.site_id);
+      // While every side is silent the one "All plants" alarm covers it: single-side
+      // alarms already open stay open, no new ones start (null = leave as is). Just
+      // after that outage ends, sides still silent get a grace period, since pollers
+      // come back a few seconds apart.
+      const active = !commOn ? false : !l ? false : (allLost || recovering) ? null : true;
+      conds.push({ site_id: s.site_id, plant: s.plantName, key: `${s.site_id}:comm`, alarm_type: 'comm_loss',
+        label: 'Lost Communication', value: null, setpoint: null, delay: 0, active,
+        message: l ? `${s.plantName} — no SCADA data for ${Math.round((Date.now() - l.newest) / 60000)} min (last data ${ago(l.newest)}).` : '' });
+    }
+    const newestAll = Math.max(0, ...lost.map(l => l.newest));
+    conds.push({ site_id: null, plant: 'All plants', key: 'all:comm', alarm_type: 'comm_loss', label: 'Lost Communication',
+      value: null, setpoint: null, delay: 0, active: commOn && allLost,
+      message: allLost ? `No SCADA data from any pumping plant for ${Math.round((Date.now() - newestAll) / 60000)} min `
+        + `(last data ${ago(newestAll)}). InfluxDB or the PLC pollers may be down.` : '' });
 
     const { rows: open } = await pool.query(`SELECT * FROM scada_history WHERE cleared_at IS NULL`);
     const openByKey = new Map(open.map(r => [r.alarm_key, r]));
@@ -9777,7 +9826,8 @@ app.get('/api/scada/alarms', requireAuth, requireScadaAccess, async (req, res) =
     const { rows: recent } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
       ORDER BY triggered_at DESC LIMIT 100`);
     res.json({ enabled: !!cfg.enabled, ready: !!cfg.token && (cfg.steps || []).length > 0,
-      influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000, plants, active, recent });
+      influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000,
+      comm_enabled: cfg.comm_enabled !== false, comm_min: Number(cfg.comm_min) || 15, plants, active, recent });
   } catch (err) { handleErr(res, err); }
 });
 
@@ -9870,7 +9920,9 @@ function scadaAlarmCleanSettings(b) {
   if (!Number.isInteger(repeat) || repeat < 0 || repeat > 240) err('Repeat: 0–240 minutes');
   const app_url = String(b.app_url || '').trim();
   if (app_url && !/^https?:\/\/[^\s]{1,200}$/.test(app_url)) err('WaterMark address must start with http:// or https://');
-  return { enabled: !!b.enabled, accounts, steps, repeat_min: repeat, app_url };
+  const comm_min = Number(b.comm_min ?? 15);
+  if (!Number.isInteger(comm_min) || comm_min < 5 || comm_min > 240) err('Lost communication: 5–240 minutes');
+  return { enabled: !!b.enabled, accounts, steps, repeat_min: repeat, app_url, comm_enabled: b.comm_enabled !== false, comm_min };
 }
 
 app.put('/api/settings/scada-alarms', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {

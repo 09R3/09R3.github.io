@@ -2285,7 +2285,8 @@ function renderScadaAlarms() {
       <div id="scada-al-active"><div class="placeholder-msg">Loading…</div></div>
       <div class="scada-section-hdr">Set points</div>
       <p class="scada-al-note">An alarm is sent when a reading stays at or above its high set point (or at or below
-        its low one) for 1 minute. 0 or blank turns that alarm off. Motor control fail and skid fail alarm as soon as they turn on.</p>
+        its low one) for 1 minute. 0 or blank turns that alarm off. Motor control fail and skid fail alarm as soon as they turn on.
+        <span id="scada-al-commnote"></span></p>
       <div id="scada-al-plants"><div class="placeholder-msg">Loading…</div></div>
       <div class="scada-section-hdr">Recent alarms</div>
       <div id="scada-al-recent"><div class="placeholder-msg">Loading…</div></div>
@@ -2401,6 +2402,9 @@ function patchScadaAlarmLists() {
   if (!d.enabled) notes.push('Alarm notifications are off, so alarms show here but no Pushover messages are sent (Settings → SCADA Alarms).');
   else if (!d.ready) notes.push('Alarm notifications are on, but the Pushover token or call order isn’t set up (Settings → SCADA Alarms).');
   el('scada-al-status').innerHTML = notes.map(n => `<div class="scada-al-banner">${escHtml(n)}</div>`).join('');
+  el('scada-al-commnote').textContent = d.comm_enabled
+    ? `A plant that sends no data for ${d.comm_min} minutes sends a Lost Communication alarm.`
+    : 'Lost communication alarms are off.';
   el('scada-al-active').innerHTML = d.active.length
     ? d.active.map(a => scadaAlarmItemHtml(a, true)).join('') : '<div class="placeholder-msg">No active alarms found.</div>';
   el('scada-al-ackall').classList.toggle('hidden', scadaAlarmUnacked() < 2);

@@ -13459,6 +13459,8 @@ async function initScadaAlarmSettingsPanel() {
       + 'Create an application at pushover.net → Your Applications; its API token goes here.';
   el('sca-app-url').value = _scaCfg.app_url || '';
   el('sca-repeat').value = _scaCfg.repeat_min ?? 15;
+  el('sca-comm-enabled').checked = _scaCfg.comm_enabled !== false;
+  el('sca-comm-min').value = _scaCfg.comm_min ?? 15;
   scaRenderAccounts();
   scaRenderSteps();
   msg.classList.add('hidden');
@@ -13488,9 +13490,9 @@ function scaRenderAccounts() {
   box.innerHTML = _scaCfg.accounts.length ? _scaCfg.accounts.map(a => `
     <div class="sca-acct" data-id="${escHtml(a.id)}">
       <div class="sca-acct-grid">
-        <input class="ctrl-input sca-a-name" placeholder="Name (e.g. On-call 1)" maxlength="60" value="${escHtml(a.name || '')}">
-        <input class="ctrl-input sca-a-key" placeholder="User key" maxlength="30" autocomplete="off" spellcheck="false" value="${escHtml(a.user_key || '')}">
-        <input class="ctrl-input sca-a-device" placeholder="Device (optional)" maxlength="25" value="${escHtml(a.device || '')}">
+        <label class="sca-label">Nickname <input class="ctrl-input sca-a-name" placeholder="e.g. On-call 1, Mike" maxlength="60" value="${escHtml(a.name || '')}"></label>
+        <label class="sca-label">Pushover user key <input class="ctrl-input sca-a-key" placeholder="30 letters and numbers" maxlength="30" autocomplete="off" spellcheck="false" value="${escHtml(a.user_key || '')}"></label>
+        <label class="sca-label">Device <input class="ctrl-input sca-a-device" placeholder="Optional — blank = all" maxlength="25" value="${escHtml(a.device || '')}"></label>
       </div>
       <div class="sca-acct-btns">
         <button type="button" class="btn btn-secondary btn-sm" data-sca-test="${escHtml(a.id)}">Send Test</button>
@@ -13509,7 +13511,7 @@ function scaRenderSteps() {
       <div class="sca-step-main">
         <select class="ctrl-input sca-s-acct">${opts(s.account_id)}</select>
         ${i === 0 ? '<span class="sca-step-wait">right away</span>'
-          : `<span class="sca-step-wait">after <input type="number" class="ctrl-input ctrl-input-sm sca-s-wait" min="1" max="240" step="1" inputmode="numeric" value="${escHtml(String(s.wait_min ?? 5))}"> min</span>`}
+          : `<span class="sca-step-wait">wait <input type="number" class="ctrl-input ctrl-input-sm sca-s-wait" min="1" max="240" step="1" inputmode="numeric" value="${escHtml(String(s.wait_min ?? 5))}" aria-label="Minutes to wait before step ${i + 1}"> min after step ${i}</span>`}
       </div>
       <div class="sca-step-btns">
         <button type="button" class="btn btn-secondary btn-sm" data-sca-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">&#8593;</button>
@@ -13586,6 +13588,8 @@ el('sca-save-btn').addEventListener('click', async () => {
     accounts: _scaCfg.accounts,
     steps: _scaCfg.steps.map((s, i) => ({ account_id: s.account_id, wait_min: i === 0 ? 0 : s.wait_min })),
     repeat_min: el('sca-repeat').value === '' ? 0 : Number(el('sca-repeat').value),
+    comm_enabled: el('sca-comm-enabled').checked,
+    comm_min: el('sca-comm-min').value === '' ? 15 : Number(el('sca-comm-min').value),
   };
   if (body.enabled && !_scaCfg.token_set && !body.token) return showError('sca-error', 'Enter the Pushover app token before turning alarms on.');
   if (body.enabled && !body.steps.length) return showError('sca-error', 'Add at least one call order step before turning alarms on.');
