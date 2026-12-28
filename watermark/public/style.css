@@ -4727,3 +4727,68 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .ui-switch input:checked + .ui-switch-track .ui-switch-thumb { transform: translateX(18px); }
 .ui-switch input:focus-visible + .ui-switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ui-switch-label { font-size: 14px; font-weight: 600; }
+
+/* ── SCADA Dashboard → Alarms ───────────────────────────────────────────── */
+.scada-tabs { overflow-x: auto; scrollbar-width: none; }
+.scada-tabs::-webkit-scrollbar { display: none; }
+.scada-tab { flex: 1 1 auto; min-width: 0; padding: 8px 4px; font-size: 0.84rem; position: relative; white-space: nowrap; }
+.scada-tab-badge { margin-left: 3px !important; }
+.scada-tab-badge {
+  display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 5px; border-radius: 9px;
+  background: #e53935; color: #fff; font-size: 0.7rem; line-height: 18px; text-align: center; vertical-align: 1px;
+}
+.scada-al-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scada-al-hdr .btn { text-transform: none; letter-spacing: 0; }
+.scada-al-note { font-size: 0.8rem; color: var(--text-dim); margin: -2px 0 8px; }
+.scada-al-banner {
+  border: 1px solid #c77c00; background: rgba(199,124,0,0.12); color: var(--text);
+  border-radius: 8px; padding: 8px 10px; font-size: 0.82rem; margin-bottom: 8px;
+}
+.scada-al-item {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; margin-bottom: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+}
+.scada-al-item.active { border-color: #e53935; }
+.scada-al-item .scada-dot { margin-top: 4px; }
+.scada-al-main { flex: 1; min-width: 0; }
+.scada-al-title { font-weight: 700; font-size: 0.92rem; }
+.scada-al-msg { font-size: 0.84rem; margin-top: 2px; }
+.scada-al-meta { font-size: 0.75rem; color: var(--text-dim); margin-top: 3px; }
+.scada-al-txt-active { color: #ef5350; }
+.scada-al-txt-err { color: var(--red-light); }
+.scada-al-item .btn { flex-shrink: 0; align-self: center; }
+#scada-al-recent .scada-al-item { padding: 8px 10px; }
+.scada-al-sec-count { color: #ef5350; font-weight: 700; }
+.scada-al-tablewrap { overflow-x: auto; }
+.scada-al-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.scada-al-table th { text-align: left; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); padding: 6px 4px; }
+.scada-al-table td { padding: 4px; border-top: 1px solid var(--border); vertical-align: middle; }
+.scada-al-pt { white-space: nowrap; }
+.scada-al-unit { color: var(--text-dim); font-size: 0.72rem; }
+.scada-al-live { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scada-al-live.scada-al-over { color: #ef5350; }
+.scada-al-in { width: 76px; min-width: 0; }
+.scada-al-na { color: var(--text-muted); padding-left: 8px; }
+.scada-al-foot { display: flex; flex-direction: column; gap: 8px; padding: 10px 4px 4px; }
+.scada-al-updated { font-size: 0.75rem; color: var(--text-dim); }
+
+/* Settings → SCADA Alarms */
+#settings-panel-scada-alarms .settings-card { margin-bottom: 12px; }
+.sca-label { display: block; font-size: 0.82rem; font-weight: 600; margin: 10px 0 4px; }
+.sca-hint { font-size: 0.78rem; color: var(--text-dim); margin: 4px 0 8px; }
+.sca-acct { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+.sca-acct-grid { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.sca-acct-btns { display: flex; gap: 8px; margin-top: 8px; }
+.sca-acct-btns .btn { flex: 1; }
+.sca-step { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
+.sca-step:first-child { border-top: none; }
+.sca-step-num {
+  width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff;
+  display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.82rem; flex-shrink: 0;
+}
+.sca-step-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.sca-step-wait { font-size: 0.8rem; color: var(--text-dim); display: flex; align-items: center; gap: 6px; }
+.sca-s-wait { width: 64px; }
+.sca-step-btns { display: flex; gap: 4px; flex-shrink: 0; }
+.sca-step-btns .btn { min-width: 36px; min-height: 36px; padding: 4px 8px; }
+#settings-panel-scada-alarms .btn-sm { min-height: 40px; }

@@ -748,6 +748,8 @@ function onLogin(user) {
   // SCADA Dashboard — start hidden, reveal if this role is in the server allow-list
   el('nav-scada-item').classList.add('hidden');
   el('settings-scada-roles-row')?.classList.toggle('hidden', user.role !== 'admin');
+  // SCADA Alarms settings: supervisors and admins (checked on the server too)
+  el('settings-scada-alarms-row')?.classList.toggle('hidden', !['supervisor', 'admin'].includes(user.role));
   applyScadaVisibility(user);
   // Populate account info on settings screen
   el('settings-full-name').textContent = user.full_name || '—';
@@ -8399,6 +8401,7 @@ const SETTINGS_PANEL_NAMES = {
   chargecodes:      'Charge Code Settings',
   'time-off':       'Time Off Settings',
   summary:          'Summary Settings',
+  'scada-alarms':   'SCADA Alarms',
 };
 function openSettingsPanel(panelId) {
   el('settings-main').classList.add('hidden');
@@ -8418,6 +8421,7 @@ function openSettingsPanel(panelId) {
   if (panelId === 'chargecodes')    initChargeCodesSettings();
   if (panelId === 'time-off')       initTimeOffSettingsPanel();
   if (panelId === 'summary')        initSummarySettingsPanel();
+  if (panelId === 'scada-alarms')   initScadaAlarmSettingsPanel();
   if (panelId === 'appinfo') {
     const ls = localStorage.getItem('watermark-last-sync');
     el('settings-last-sync').textContent = ls ? new Date(ls).toLocaleString() : 'Never';
@@ -13425,6 +13429,175 @@ function buildMonthlySummaryPdfHtml(m) {
        <td class="n">${f2(r.last)}${r.last_date ? ` <span class="m">${escHtml(msFmtDay(r.last_date))}</span>` : ''}</td><td class="n">${f2(r.max_gauge)}</td>
        <td class="n">${r.days_over || ''}</td><td class="n">${r.readings}</td>`)}`;
 }
+
+// ── Settings → SCADA Alarms ──
+// Pushover accounts, the call order (who gets an alarm and how long to wait
+// before the next person) and the on/off switch. Supervisor / admin only.
+let _scaCfg = null;
+const scaNewId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+async function initScadaAlarmSettingsPanel() {
+  const msg = el('sca-msg');
+  el('sca-form').classList.add('hidden');
+  msg.textContent = 'Loading…'; msg.classList.remove('hidden');
+  clearError('sca-error');
+  try {
+    _scaCfg = await api('GET', '/api/settings/scada-alarms');
+  } catch {
+    msg.textContent = 'Failed to load.';
+    return;
+  }
+  _scaCfg.accounts = _scaCfg.accounts || [];
+  _scaCfg.steps = _scaCfg.steps || [];
+  el('sca-enabled').checked = !!_scaCfg.enabled;
+  el('sca-token').value = '';
+  el('sca-token').placeholder = _scaCfg.token_set ? `Saved (${_scaCfg.token_hint})` : 'Paste your Pushover app token';
+  el('sca-token').disabled = _scaCfg.token_source === 'env';
+  el('sca-token-hint').textContent = _scaCfg.token_source === 'env'
+    ? 'Set in the server’s .env (PUSHOVER_APP_TOKEN), which takes priority. Change it there.'
+    : (_scaCfg.token_set ? 'Leave blank to keep the saved token, or paste a new one to replace it. ' : '')
+      + 'Create an application at pushover.net → Your Applications; its API token goes here.';
+  el('sca-app-url').value = _scaCfg.app_url || '';
+  el('sca-repeat').value = _scaCfg.repeat_min ?? 15;
+  scaRenderAccounts();
+  scaRenderSteps();
+  msg.classList.add('hidden');
+  el('sca-form').classList.remove('hidden');
+}
+
+// Read the account rows back into _scaCfg (keeps typed values across re-renders)
+function scaReadForm() {
+  el('sca-accounts').querySelectorAll('.sca-acct').forEach(row => {
+    const a = _scaCfg.accounts.find(x => x.id === row.dataset.id);
+    if (!a) return;
+    a.name = row.querySelector('.sca-a-name').value.trim();
+    a.user_key = row.querySelector('.sca-a-key').value.trim();
+    a.device = row.querySelector('.sca-a-device').value.trim();
+  });
+  el('sca-steps').querySelectorAll('.sca-step').forEach((row, i) => {
+    const s = _scaCfg.steps[i];
+    if (!s) return;
+    s.account_id = row.querySelector('.sca-s-acct').value;
+    const w = row.querySelector('.sca-s-wait');
+    if (w) s.wait_min = w.value === '' ? '' : Number(w.value);
+  });
+}
+
+function scaRenderAccounts() {
+  const box = el('sca-accounts');
+  box.innerHTML = _scaCfg.accounts.length ? _scaCfg.accounts.map(a => `
+    <div class="sca-acct" data-id="${escHtml(a.id)}">
+      <div class="sca-acct-grid">
+        <input class="ctrl-input sca-a-name" placeholder="Name (e.g. On-call 1)" maxlength="60" value="${escHtml(a.name || '')}">
+        <input class="ctrl-input sca-a-key" placeholder="User key" maxlength="30" autocomplete="off" spellcheck="false" value="${escHtml(a.user_key || '')}">
+        <input class="ctrl-input sca-a-device" placeholder="Device (optional)" maxlength="25" value="${escHtml(a.device || '')}">
+      </div>
+      <div class="sca-acct-btns">
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-test="${escHtml(a.id)}">Send Test</button>
+        <button type="button" class="btn btn-danger btn-sm" data-sca-del="${escHtml(a.id)}">Remove</button>
+      </div>
+    </div>`).join('') : '<div class="placeholder-msg">No Pushover accounts found.</div>';
+}
+
+function scaRenderSteps() {
+  const box = el('sca-steps');
+  const opts = sel => `<option value="">Choose…</option>` + _scaCfg.accounts.map(a =>
+    `<option value="${escHtml(a.id)}"${a.id === sel ? ' selected' : ''}>${escHtml(a.name || '(no name)')}</option>`).join('');
+  box.innerHTML = _scaCfg.steps.length ? _scaCfg.steps.map((s, i) => `
+    <div class="sca-step">
+      <span class="sca-step-num">${i + 1}</span>
+      <div class="sca-step-main">
+        <select class="ctrl-input sca-s-acct">${opts(s.account_id)}</select>
+        ${i === 0 ? '<span class="sca-step-wait">right away</span>'
+          : `<span class="sca-step-wait">after <input type="number" class="ctrl-input ctrl-input-sm sca-s-wait" min="1" max="240" step="1" inputmode="numeric" value="${escHtml(String(s.wait_min ?? 5))}"> min</span>`}
+      </div>
+      <div class="sca-step-btns">
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">&#8593;</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-down="${i}" ${i === _scaCfg.steps.length - 1 ? 'disabled' : ''} aria-label="Move down">&#8595;</button>
+        <button type="button" class="btn btn-danger btn-sm" data-sca-rm="${i}" aria-label="Remove step">&times;</button>
+      </div>
+    </div>`).join('') : '<div class="placeholder-msg">No call order steps found.</div>';
+}
+
+el('sca-add-account').addEventListener('click', () => {
+  scaReadForm();
+  _scaCfg.accounts.push({ id: scaNewId(), name: '', user_key: '', device: '' });
+  scaRenderAccounts(); scaRenderSteps();
+  el('sca-accounts').querySelector('.sca-acct:last-child .sca-a-name')?.focus();
+});
+el('sca-add-step').addEventListener('click', () => {
+  scaReadForm();
+  if (!_scaCfg.accounts.length) return showError('sca-error', 'Add a Pushover account first.');
+  const used = new Set(_scaCfg.steps.map(s => s.account_id));
+  const next = _scaCfg.accounts.find(a => !used.has(a.id)) || _scaCfg.accounts[0];
+  _scaCfg.steps.push({ account_id: next.id, wait_min: 5 });
+  scaRenderSteps();
+});
+el('sca-accounts').addEventListener('click', async e => {
+  const del = e.target.closest('[data-sca-del]');
+  const test = e.target.closest('[data-sca-test]');
+  if (!del && !test) return;
+  scaReadForm();
+  if (del) {
+    const id = del.dataset.scaDel;
+    const a = _scaCfg.accounts.find(x => x.id === id);
+    const inSteps = _scaCfg.steps.some(s => s.account_id === id);
+    if (!confirm(`Remove ${a?.name || 'this account'}${inSteps ? ' and its call order steps' : ''}?`)) return;
+    _scaCfg.accounts = _scaCfg.accounts.filter(x => x.id !== id);
+    _scaCfg.steps = _scaCfg.steps.filter(s => s.account_id !== id);
+    scaRenderAccounts(); scaRenderSteps();
+    return;
+  }
+  const a = _scaCfg.accounts.find(x => x.id === test.dataset.scaTest);
+  clearError('sca-error');
+  const _save = beginSave(test, 'Sending…');
+  try {
+    await api('POST', '/api/settings/scada-alarms/test', { user_key: a.user_key, device: a.device, token: el('sca-token').value.trim() });
+    showToast(`Test sent to ${a.name || 'account'}`, 'success');
+  } catch (err) {
+    showError('sca-error', `Test to ${a.name || 'account'} failed: ${err.message}`);
+  } finally { _save(); }
+});
+el('sca-steps').addEventListener('click', e => {
+  const up = e.target.closest('[data-sca-up]'), down = e.target.closest('[data-sca-down]'), rm = e.target.closest('[data-sca-rm]');
+  if (!up && !down && !rm) return;
+  scaReadForm();
+  const s = _scaCfg.steps;
+  if (rm) s.splice(Number(rm.dataset.scaRm), 1);
+  else {
+    const i = Number((up || down).dataset[up ? 'scaUp' : 'scaDown']), j = up ? i - 1 : i + 1;
+    if (j < 0 || j >= s.length) return;
+    // Waits stay with their position ("step 2 waits 5 min"); only the people move
+    [s[i].account_id, s[j].account_id] = [s[j].account_id, s[i].account_id];
+  }
+  if (s[1] && (s[1].wait_min === '' || s[1].wait_min == null)) s[1].wait_min = 5;
+  scaRenderSteps();
+});
+// Names typed in the accounts list show up in the call order dropdowns
+el('sca-accounts').addEventListener('change', () => { scaReadForm(); scaRenderSteps(); });
+
+el('sca-save-btn').addEventListener('click', async () => {
+  clearError('sca-error');
+  scaReadForm();
+  const body = {
+    enabled: el('sca-enabled').checked,
+    token: el('sca-token').disabled ? '' : el('sca-token').value.trim(),
+    app_url: el('sca-app-url').value.trim(),
+    accounts: _scaCfg.accounts,
+    steps: _scaCfg.steps.map((s, i) => ({ account_id: s.account_id, wait_min: i === 0 ? 0 : s.wait_min })),
+    repeat_min: el('sca-repeat').value === '' ? 0 : Number(el('sca-repeat').value),
+  };
+  if (body.enabled && !_scaCfg.token_set && !body.token) return showError('sca-error', 'Enter the Pushover app token before turning alarms on.');
+  if (body.enabled && !body.steps.length) return showError('sca-error', 'Add at least one call order step before turning alarms on.');
+  const _save = beginSave(el('sca-save-btn'));
+  try {
+    _scaCfg = await api('PUT', '/api/settings/scada-alarms', body);
+    showToast('SCADA alarm settings saved', 'success');
+    initScadaAlarmSettingsPanel();
+  } catch (err) {
+    showError('sca-error', err.message);
+  } finally { _save(); }
+});
 
 // ── Settings → Summary Settings ──
 const SUM_KEYS = ['totalizer_tol_pct', 'totalizer_min_af', 'totalizer_max_days', 'gauge_jump_ft', 'order_tol_cfs', 'order_tol_pct', 'snapshot_time'];

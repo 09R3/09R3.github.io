@@ -9505,6 +9505,408 @@ app.get('/api/scada/stream', requireAuth, requireScadaAccess, (req, res) => {
   req.on('close', () => clearInterval(iv));
 });
 
+// ── SCADA Alarms ──────────────────────────────────────────────────────────────
+// SCADA Dashboard → Alarms. Setpoints live in scada_alarms (one row per plant
+// side + point; 0 = that alarm is off), every alarm is logged in scada_history.
+// A monitor reads the live PLC values every 5 s:
+//  - Analog points (FB / TR / AB level, building temp, A-side air PSI): an alarm
+//    is raised once the value has stayed at/above the high setpoint (or at/below
+//    the low one) for SCADA_ALARM_DELAY_MS. A missing value (no data for 5 min)
+//    never raises or clears anything.
+//  - Each pump's MTR.Cntrl.Fail and each side's Skid.Fail: alarm as soon as the
+//    bit turns true.
+// One open row per alarm_key until the condition clears (cleared_at). Pushover
+// messages walk the call list in Settings → SCADA Alarms: step 1 at once, then
+// each next step after its wait, re-sending to everyone already called (so the
+// earlier people keep getting it), then optionally repeat to all every N min.
+// Paging stops when the alarm is acknowledged in WaterMark or clears.
+// Acknowledging is WaterMark-only (Pushover's emergency-priority receipts are
+// not used); messages go out at Pushover priority 1 (high).
+const SCADA_ALARM_DELAY_MS  = 60 * 1000;
+const SCADA_ALARM_TICK_MS   = 5000;
+const SCADA_ALARM_SETTINGS_KEY = 'scada_alarm_settings';
+const SCADA_PUSHOVER_TOKEN_KEY = 'scada_pushover_token';
+const PUSHOVER_API_URL = process.env.PUSHOVER_API_URL || 'https://api.pushover.net/1/messages.json';
+const SCADA_ALARM_ROLES = ['supervisor', 'admin'];   // Settings → SCADA Alarms
+// Point catalogue. aOnly: only the A side has this alarm.
+const SCADA_ALARM_POINTS = [
+  { point: 'FBLvl',  label: 'Forebay Level',    unit: 'ft',  high: true, low: true },
+  { point: 'TRLvl',  label: 'Trash Rack Level', unit: 'ft',  high: true, low: true },
+  { point: 'ABLvl',  label: 'Afterbay Level',   unit: 'ft',  high: true, low: true },
+  { point: 'InTmp',  label: 'Building Temp',    unit: '°F',  high: true, low: false },
+  { point: 'AirPSI', label: 'Air Pressure',     unit: 'psi', high: true, low: true, aOnly: true },
+];
+
+pool.query(`
+  CREATE TABLE IF NOT EXISTS scada_alarms (
+    alarm_id    SERIAL PRIMARY KEY,
+    site_id     TEXT NOT NULL,
+    point       TEXT NOT NULL,
+    high_sp     NUMERIC NOT NULL DEFAULT 0,
+    low_sp      NUMERIC NOT NULL DEFAULT 0,
+    updated_by  TEXT,
+    updated_at  TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (site_id, point)
+  )
+`).then(() => pool.query(`
+  CREATE TABLE IF NOT EXISTS scada_history (
+    history_id      SERIAL PRIMARY KEY,
+    alarm_key       TEXT NOT NULL,
+    site_id         TEXT,
+    plant           TEXT,
+    alarm_type      TEXT NOT NULL,
+    label           TEXT,
+    message         TEXT,
+    value           NUMERIC,
+    setpoint        NUMERIC,
+    triggered_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    cleared_at      TIMESTAMPTZ,
+    acknowledged_at TIMESTAMPTZ,
+    acknowledged_by TEXT,
+    notify          BOOLEAN NOT NULL DEFAULT true,
+    notify_step     INT NOT NULL DEFAULT -1,
+    next_notify_at  TIMESTAMPTZ,
+    notifications   JSONB NOT NULL DEFAULT '[]'::jsonb
+  )
+`)).then(() => pool.query(`CREATE INDEX IF NOT EXISTS scada_history_open ON scada_history (alarm_key) WHERE cleared_at IS NULL`))
+  .then(() => pool.query(`CREATE INDEX IF NOT EXISTS scada_history_time ON scada_history (triggered_at DESC)`))
+  .then(() => setInterval(scadaAlarmTick, SCADA_ALARM_TICK_MS))
+  .catch(err => console.error('Migration error (scada_alarms):', err.message));
+
+// Plants 1–7 with their A / B sides and the points each side can alarm on.
+function scadaAlarmPlants() {
+  if (!SCADA_CONFIG) return [];
+  const plants = new Map();
+  for (const site of SCADA_CONFIG.sites) {
+    const m = /^pp(\d+)([ab])$/.exec(site.id);
+    if (!m) continue;
+    const num = Number(m[1]), side = m[2].toUpperCase();
+    if (!plants.has(num)) plants.set(num, { num, name: `Pumping Plant ${num}`, sides: [] });
+    const sensors = site.sensors || SCADA_CONFIG.defaultSensors || [];
+    plants.get(num).sides.push({
+      site_id: site.id, side, name: site.name, influxSite: site.influxSite, pumps: site.pumps,
+      pumpLabels: site.pumpLabels || {},
+      points: SCADA_ALARM_POINTS.filter(p => sensors.includes(p.point) && (!p.aOnly || side === 'A')),
+    });
+  }
+  return [...plants.values()].sort((a, b) => a.num - b.num)
+    .map(p => ({ ...p, sides: p.sides.sort((a, b) => a.side.localeCompare(b.side)) }));
+}
+
+const scadaAlarmNum = v => (v == null || v === '' || !isFinite(Number(v)) ? 0 : Number(v));
+
+// Settings (cached; saving clears the cache)
+let _scadaAlarmCfg = null;
+const SCADA_ALARM_DEFAULTS = { enabled: false, accounts: [], steps: [], repeat_min: 15, app_url: '' };
+async function scadaAlarmSettings() {
+  if (_scadaAlarmCfg) return _scadaAlarmCfg;
+  const { rows } = await pool.query(`SELECT key, value FROM app_settings WHERE key = ANY($1)`,
+    [[SCADA_ALARM_SETTINGS_KEY, SCADA_PUSHOVER_TOKEN_KEY]]);
+  const get = k => rows.find(r => r.key === k)?.value;
+  let saved = {};
+  try { saved = JSON.parse(get(SCADA_ALARM_SETTINGS_KEY) || '{}'); } catch { saved = {}; }
+  const envToken = process.env.PUSHOVER_APP_TOKEN || process.env.PUSHOVER_TOKEN || '';
+  _scadaAlarmCfg = {
+    ...SCADA_ALARM_DEFAULTS, ...saved,
+    token: envToken || get(SCADA_PUSHOVER_TOKEN_KEY) || '',
+    token_source: envToken ? 'env' : (get(SCADA_PUSHOVER_TOKEN_KEY) ? 'settings' : null),
+  };
+  return _scadaAlarmCfg;
+}
+
+async function pushoverSend(token, account, msg) {
+  const body = new URLSearchParams({
+    token, user: account.user_key, title: msg.title.slice(0, 250), message: msg.message.slice(0, 1024),
+    priority: '1', timestamp: String(Math.floor((msg.at || Date.now()) / 1000)),
+  });
+  if (account.device) body.set('device', account.device);
+  if (msg.url) { body.set('url', msg.url); body.set('url_title', 'Open WaterMark to acknowledge'); }
+  const r = await fetch(PUSHOVER_API_URL, { method: 'POST', body, signal: AbortSignal.timeout(10000) });
+  let j = {};
+  try { j = await r.json(); } catch { /* not JSON */ }
+  if (!r.ok || j.status !== 1) throw new Error((j.errors || []).join('; ') || `Pushover HTTP ${r.status}`);
+}
+
+// Sends step k of the call list for one open alarm row (and everyone before
+// it), logs it in notifications and schedules the next step / repeat.
+async function scadaAlarmNotify(row, k, cfg) {
+  const steps = (cfg.steps || []).filter(s => cfg.accounts.some(a => a.id === s.account_id));
+  if (!steps.length || !cfg.token) {
+    await pool.query(`UPDATE scada_history SET next_notify_at = NULL,
+        notifications = notifications || $2::jsonb WHERE history_id = $1`,
+      [row.history_id, JSON.stringify([{ at: new Date().toISOString(), step: 0, sent: [],
+        error: !cfg.token ? 'No Pushover app token set' : 'No one on the call list' }])]);
+    return;
+  }
+  k = Math.min(k, steps.length - 1);
+  const repeat = row.notify_step >= k && row.notify_step >= 0;     // past the last step
+  const ids = [...new Set(steps.slice(0, k + 1).map(s => s.account_id))];
+  const mins = Math.max(0, Math.round((Date.now() - new Date(row.triggered_at).getTime()) / 60000));
+  const msg = {
+    title: `${row.plant || ''} · ${row.label}`.replace(/^ · /, ''),
+    message: (k > 0 || repeat ? `Not acknowledged after ${mins} min. ` : '') + row.message,
+    url: cfg.app_url || '', at: new Date(row.triggered_at).getTime(),
+  };
+  const sent = [], failed = [];
+  for (const id of ids) {
+    const acct = cfg.accounts.find(a => a.id === id);
+    try { await pushoverSend(cfg.token, acct, msg); sent.push(acct.name); }
+    catch (e) { failed.push(`${acct.name}: ${e.message}`); }
+  }
+  const nextMin = k + 1 < steps.length ? Number(steps[k + 1].wait_min) || 0
+                : Number(cfg.repeat_min) > 0 ? Number(cfg.repeat_min) : null;
+  await pool.query(`
+    UPDATE scada_history SET notify_step = $2,
+      next_notify_at = CASE WHEN $3::numeric IS NULL THEN NULL ELSE NOW() + ($3::numeric * INTERVAL '1 minute') END,
+      notifications = notifications || $4::jsonb
+    WHERE history_id = $1`,
+    [row.history_id, k, nextMin, JSON.stringify([{ at: new Date().toISOString(), step: k + 1, repeat, sent,
+      ...(failed.length ? { error: failed.join('; ') } : {}) }])]);
+  if (failed.length) console.warn(`SCADA alarm ${row.history_id}: Pushover failed — ${failed.join('; ')}`);
+}
+
+const scadaAlarmPending = new Map();   // alarm_key → ms the condition was first seen
+let _scadaAlarmBusy = false;
+async function scadaAlarmTick() {
+  if (_scadaAlarmBusy || !SCADA_CONFIG || !getInfluxQuery()) return;
+  _scadaAlarmBusy = true;
+  try {
+    const cfg = await scadaAlarmSettings();
+    const plants = scadaAlarmPlants();
+    const { rows: sps } = await pool.query(`SELECT site_id, point, high_sp, low_sp FROM scada_alarms`);
+    const spOf = (site, point) => sps.find(r => r.site_id === site && r.point === point) || { high_sp: 0, low_sp: 0 };
+
+    // Every condition to check: { key, active (true/false/null = unknown), delay, ... }
+    const conds = [], tags = [];
+    for (const plant of plants) for (const s of plant.sides) {
+      for (const p of s.points) tags.push(`${s.influxSite}.${p.point}.SCL.PV`);
+      for (const pump of s.pumps) tags.push(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
+      tags.push(`${s.influxSite}.Skid.Fail`);
+    }
+    const cur = await scadaGetCurrent(tags);
+    const val = t => (cur[t] && cur[t].v != null && isFinite(Number(cur[t].v)) ? Number(cur[t].v) : null);
+    const fmt = (v, unit) => `${unit === '°F' ? Math.round(v) : Number(v).toFixed(2)} ${unit}`;
+    for (const plant of plants) for (const s of plant.sides) {
+      const plantName = `PP ${plant.num}${s.side}`;
+      for (const p of s.points) {
+        const v = val(`${s.influxSite}.${p.point}.SCL.PV`);
+        const sp = spOf(s.site_id, p.point);
+        const hi = Number(sp.high_sp) || 0, lo = p.low ? Number(sp.low_sp) || 0 : 0;
+        const base = { site_id: s.site_id, plant: plantName, value: v, delay: SCADA_ALARM_DELAY_MS };
+        const type = p.point === 'InTmp' ? 'temp' : p.point === 'AirPSI' ? 'psi' : 'level';
+        conds.push({ ...base, key: `${s.site_id}:${p.point}:high`, alarm_type: `high_${type}`, setpoint: hi,
+          label: `High ${p.label}`, active: !hi ? false : v == null ? null : v >= hi,
+          message: v == null ? '' : `${plantName} ${p.label} ${fmt(v, p.unit)} — at or above the high set point of ${fmt(hi, p.unit)}.` });
+        if (p.low) conds.push({ ...base, key: `${s.site_id}:${p.point}:low`, alarm_type: `low_${type}`, setpoint: lo,
+          label: `Low ${p.label}`, active: !lo ? false : v == null ? null : v <= lo,
+          message: v == null ? '' : `${plantName} ${p.label} ${fmt(v, p.unit)} — at or below the low set point of ${fmt(lo, p.unit)}.` });
+      }
+      for (const pump of s.pumps) {
+        const v = val(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
+        const lbl = s.pumpLabels[pump] || pump;
+        conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:${pump}:mtrfail`, alarm_type: 'motor_fail',
+          label: `Pump ${lbl} Motor Control Fail`, value: v, setpoint: null, delay: 0,
+          active: v == null ? null : v >= 0.5,
+          message: `${plantName} Pump ${lbl} — MTR.Cntrl.Fail is on.` });
+      }
+      const sv = val(`${s.influxSite}.Skid.Fail`);
+      conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:skidfail`, alarm_type: 'skid_fail',
+        label: 'Skid Fail', value: sv, setpoint: null, delay: 0, active: sv == null ? null : sv >= 0.5,
+        message: `${plantName} — Skid.Fail is on.` });
+    }
+
+    const { rows: open } = await pool.query(`SELECT * FROM scada_history WHERE cleared_at IS NULL`);
+    const openByKey = new Map(open.map(r => [r.alarm_key, r]));
+    const now = Date.now();
+    for (const c of conds) {
+      if (c.active === null) { scadaAlarmPending.delete(c.key); continue; }       // no data: leave as is
+      if (!c.active) {
+        scadaAlarmPending.delete(c.key);
+        const o = openByKey.get(c.key);
+        if (o) await pool.query(`UPDATE scada_history SET cleared_at = NOW(), next_notify_at = NULL WHERE history_id = $1`, [o.history_id]);
+        continue;
+      }
+      if (openByKey.has(c.key)) continue;
+      if (c.delay) {
+        const since = scadaAlarmPending.get(c.key) ?? now;
+        scadaAlarmPending.set(c.key, since);
+        if (now - since < c.delay) continue;
+      }
+      scadaAlarmPending.delete(c.key);
+      const { rows: [row] } = await pool.query(`
+        INSERT INTO scada_history (alarm_key, site_id, plant, alarm_type, label, message, value, setpoint, notify, next_notify_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 THEN NOW() END) RETURNING *`,
+        [c.key, c.site_id, c.plant, c.alarm_type, c.label, c.message, c.value, c.setpoint, !!cfg.enabled]);
+      console.log(`SCADA alarm: ${c.plant} ${c.label}${cfg.enabled ? '' : ' (notifications off)'}`);
+      openByKey.set(c.key, row);
+    }
+
+    // Pushover: anything due (new alarms are due at once)
+    if (cfg.enabled) {
+      const { rows: due } = await pool.query(`
+        SELECT * FROM scada_history WHERE notify AND cleared_at IS NULL AND acknowledged_at IS NULL
+          AND next_notify_at IS NOT NULL AND next_notify_at <= NOW() ORDER BY triggered_at`);
+      for (const r of due) await scadaAlarmNotify(r, r.notify_step + 1, cfg);
+    }
+  } catch (err) {
+    console.error('SCADA alarm check failed:', err.message);
+  } finally {
+    _scadaAlarmBusy = false;
+  }
+}
+
+const SCADA_HISTORY_COLS = `history_id, alarm_key, site_id, plant, alarm_type, label, message, value, setpoint,
+  triggered_at, cleared_at, acknowledged_at, acknowledged_by, notify, notifications`;
+
+// Alarms tab: setpoints, open / unacknowledged alarms and the recent log.
+app.get('/api/scada/alarms', requireAuth, requireScadaAccess, async (req, res) => {
+  if (!SCADA_CONFIG) return res.status(503).json({ error: 'SCADA not configured' });
+  try {
+    const cfg = await scadaAlarmSettings();
+    const { rows: sps } = await pool.query(`SELECT site_id, point, high_sp, low_sp, updated_by, updated_at FROM scada_alarms`);
+    const plants = scadaAlarmPlants().map(p => ({ num: p.num, name: p.name,
+      sides: p.sides.map(s => ({ site_id: s.site_id, side: s.side, name: s.name,
+        points: s.points.map(pt => {
+          const sp = sps.find(r => r.site_id === s.site_id && r.point === pt.point);
+          return { point: pt.point, label: pt.label, unit: pt.unit, high: pt.high, low: pt.low,
+            high_sp: sp ? Number(sp.high_sp) : 0, low_sp: sp ? Number(sp.low_sp) : 0,
+            updated_by: sp?.updated_by || null, updated_at: sp?.updated_at || null };
+        }) })) }));
+    const { rows: active } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
+      WHERE cleared_at IS NULL OR acknowledged_at IS NULL ORDER BY triggered_at DESC LIMIT 200`);
+    const { rows: recent } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
+      ORDER BY triggered_at DESC LIMIT 100`);
+    res.json({ enabled: !!cfg.enabled, ready: !!cfg.token && (cfg.steps || []).length > 0,
+      influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000, plants, active, recent });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Save setpoints (anyone with SCADA access). 0 or blank = that alarm is off.
+app.put('/api/scada/alarms/setpoints', requireAuth, requireScadaAccess, async (req, res) => {
+  const list = Array.isArray(req.body?.setpoints) ? req.body.setpoints : [];
+  const valid = new Map();
+  for (const p of scadaAlarmPlants()) for (const s of p.sides) for (const pt of s.points) valid.set(`${s.site_id}:${pt.point}`, pt);
+  const rows = [];
+  for (const sp of list) {
+    const pt = valid.get(`${sp?.site_id}:${sp?.point}`);
+    if (!pt) return res.status(400).json({ error: 'Unknown alarm point' });
+    const hi = scadaAlarmNum(sp.high_sp), lo = pt.low ? scadaAlarmNum(sp.low_sp) : 0;
+    if (Math.abs(hi) > 100000 || Math.abs(lo) > 100000) return res.status(400).json({ error: 'Set point out of range' });
+    if (hi && lo && lo >= hi) return res.status(400).json({ error: `${pt.label}: the low set point must be below the high one` });
+    rows.push([sp.site_id, sp.point, hi, lo]);
+  }
+  if (!rows.length) return res.status(400).json({ error: 'Nothing to save' });
+  const who = req.user.full_name || req.user.username;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const [site, point, hi, lo] of rows) {
+      await client.query(`
+        INSERT INTO scada_alarms (site_id, point, high_sp, low_sp, updated_by, updated_at)
+        VALUES ($1,$2,$3,$4,$5,NOW())
+        ON CONFLICT (site_id, point) DO UPDATE SET high_sp = EXCLUDED.high_sp, low_sp = EXCLUDED.low_sp,
+          updated_by = EXCLUDED.updated_by, updated_at = NOW()
+        WHERE scada_alarms.high_sp IS DISTINCT FROM EXCLUDED.high_sp OR scada_alarms.low_sp IS DISTINCT FROM EXCLUDED.low_sp`,
+        [site, point, hi, lo, who]);
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); handleErr(res, err); }
+  finally { client.release(); }
+});
+
+// Acknowledge one alarm, or all open ones (id = 'all'). Anyone with SCADA access.
+app.post('/api/scada/alarms/:id/ack', requireAuth, requireScadaAccess, async (req, res) => {
+  const all = req.params.id === 'all';
+  const id = parseInt(req.params.id, 10);
+  if (!all && !(id > 0)) return res.status(400).json({ error: 'Invalid id' });
+  const who = req.user.full_name || req.user.username;
+  try {
+    const { rows } = await pool.query(`
+      UPDATE scada_history SET acknowledged_at = NOW(), acknowledged_by = $1, next_notify_at = NULL
+      WHERE acknowledged_at IS NULL AND ${all ? 'TRUE' : 'history_id = $2'}
+      RETURNING history_id`, all ? [who] : [who, id]);
+    if (!all && !rows.length) {
+      const { rows: [r] } = await pool.query(`SELECT acknowledged_by FROM scada_history WHERE history_id = $1`, [id]);
+      if (!r) return res.status(404).json({ error: 'Alarm not found' });
+      return res.json({ ok: true, already: true, acknowledged_by: r.acknowledged_by });
+    }
+    res.json({ ok: true, count: rows.length });
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Settings → SCADA Alarms (supervisor / admin) ──
+const PUSHOVER_KEY_RE = /^[A-Za-z0-9]{30}$/;
+app.get('/api/settings/scada-alarms', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  try {
+    const { token, ...cfg } = await scadaAlarmSettings();
+    res.json({ ...cfg, token_set: !!token, token_hint: token ? `…${token.slice(-4)}` : '' });
+  } catch (err) { handleErr(res, err); }
+});
+
+function scadaAlarmCleanSettings(b) {
+  const err = m => { const e = new Error(m); e.status = 400; throw e; };
+  const accounts = (Array.isArray(b.accounts) ? b.accounts : []).map(a => {
+    const name = String(a?.name || '').trim().slice(0, 60);
+    const user_key = String(a?.user_key || '').trim();
+    const device = String(a?.device || '').trim();
+    const id = String(a?.id || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) err('Bad account id');
+    if (!name) err('Each Pushover account needs a name');
+    if (!PUSHOVER_KEY_RE.test(user_key)) err(`${name}: a Pushover user or group key is 30 letters and numbers`);
+    if (device && !/^[A-Za-z0-9_-]{1,25}$/.test(device)) err(`${name}: device names are letters, numbers, - and _ (25 max)`);
+    return { id, name, user_key, device };
+  });
+  if (accounts.length > 30) err('Too many accounts');
+  if (new Set(accounts.map(a => a.id)).size !== accounts.length) err('Duplicate account id');
+  const steps = (Array.isArray(b.steps) ? b.steps : []).map((s, i) => {
+    if (!accounts.some(a => a.id === s?.account_id)) err(`Call order step ${i + 1}: choose an account`);
+    const wait = i === 0 ? 0 : Number(s.wait_min);
+    if (i > 0 && (!Number.isInteger(wait) || wait < 1 || wait > 240)) err(`Call order step ${i + 1}: wait 1–240 minutes`);
+    return { account_id: s.account_id, wait_min: wait };
+  });
+  if (steps.length > 20) err('Too many call order steps');
+  const repeat = Number(b.repeat_min ?? 0);
+  if (!Number.isInteger(repeat) || repeat < 0 || repeat > 240) err('Repeat: 0–240 minutes');
+  const app_url = String(b.app_url || '').trim();
+  if (app_url && !/^https?:\/\/[^\s]{1,200}$/.test(app_url)) err('WaterMark address must start with http:// or https://');
+  return { enabled: !!b.enabled, accounts, steps, repeat_min: repeat, app_url };
+}
+
+app.put('/api/settings/scada-alarms', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  let clean;
+  try { clean = scadaAlarmCleanSettings(req.body || {}); }
+  catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  const token = String(req.body?.token || '').trim();
+  if (token && !PUSHOVER_KEY_RE.test(token)) return res.status(400).json({ error: 'A Pushover app token is 30 letters and numbers' });
+  try {
+    await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_ALARM_SETTINGS_KEY, JSON.stringify(clean)]);
+    if (token) await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_PUSHOVER_TOKEN_KEY, token]);
+    _scadaAlarmCfg = null;
+    const { token: t, ...cfg } = await scadaAlarmSettings();
+    res.json({ ...cfg, token_set: !!t, token_hint: t ? `…${t.slice(-4)}` : '' });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Test message to one account. Uses the token typed in (not yet saved) if given.
+app.post('/api/settings/scada-alarms/test', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  const cfg = await scadaAlarmSettings().catch(() => null);
+  const token = String(req.body?.token || '').trim() || cfg?.token;
+  const user_key = String(req.body?.user_key || '').trim();
+  const device = String(req.body?.device || '').trim();
+  if (!token) return res.status(400).json({ error: 'Enter the Pushover app token first' });
+  if (!PUSHOVER_KEY_RE.test(token)) return res.status(400).json({ error: 'A Pushover app token is 30 letters and numbers' });
+  if (!PUSHOVER_KEY_RE.test(user_key)) return res.status(400).json({ error: 'A Pushover user key is 30 letters and numbers' });
+  if (device && !/^[A-Za-z0-9_-]{1,25}$/.test(device)) return res.status(400).json({ error: 'Bad device name' });
+  try {
+    await pushoverSend(token, { user_key, device }, { title: 'WaterMark test alarm',
+      message: `Test from SCADA Alarms settings, sent by ${req.user.full_name || req.user.username}.`, url: cfg?.app_url || '' });
+    res.json({ ok: true });
+  } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
 // ── Start ─────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 4000;
 app.listen(PORT, () => {

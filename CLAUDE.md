@@ -338,6 +338,8 @@ readings_well              reading_id(PK), well_id(→wells), common_name, readi
 river_outlets              outlet_id(PK), name, sort_order, active, notes, location_id(→pond_locations), gauge_lat(NUMERIC), gauge_lon(NUMERIC), max_gauge(NUMERIC)
 safety_meeting_attendees   attendee_id(PK), meeting_id(→safety_meetings), full_name, signature_data, signed_date, created_at
 safety_meetings            meeting_id(PK), meeting_date, meeting_time, presented_by, topic, link, notes, created_by(→users), created_at, duration_min
+scada_alarms               alarm_id(PK), site_id, point, high_sp(NUMERIC), low_sp(NUMERIC), updated_by, updated_at — UNIQUE(site_id, point); 0 = off
+scada_history              history_id(PK), alarm_key, site_id, plant, alarm_type, label, message, value(NUMERIC), setpoint(NUMERIC), triggered_at, cleared_at, acknowledged_at, acknowledged_by, notify, notify_step, next_notify_at, notifications(jsonb)
 scada_equipment            scada_id(PK), building_id(→buildings), equipment_number, equipment_name, manufacturer, ip_address, notes
 siphon_breaker_swaps       swap_id(PK), swap_date, location, unit_removed_id(→siphon_breakers), unit_installed_id(→siphon_breakers), performed_by, notes, entered_by, created_at
 siphon_breakers            pump_unit_id(PK), serial_number, manufacturer, model_number, operating_psi(NUMERIC), max_psi(NUMERIC), install_date_current, current_location, status, notes

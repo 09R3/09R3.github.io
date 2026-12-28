@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.67</div>
+      <div class="login-version">v 3.68</div>
     </div>
   </div>
 </div>
@@ -2136,6 +2136,9 @@
         <button class="settings-menu-row" data-panel="summary">
           <span>Summary Settings</span><span class="settings-chevron">›</span>
         </button>
+        <button class="settings-menu-row hidden" id="settings-scada-alarms-row" data-panel="scada-alarms">
+          <span>SCADA Alarms</span><span class="settings-chevron">›</span>
+        </button>
         <button class="settings-menu-row" data-panel="bugreports">
           <span>Bug Reports</span><span class="settings-chevron">›</span>
         </button>
@@ -2311,6 +2314,47 @@
       </div>
     </div>
 
+    <!-- SCADA Alarms panel (supervisor / admin): Pushover accounts, call order, on/off.
+         Set points are on SCADA Dashboard → Alarms. See "SCADA Alarms" in server.js. -->
+    <div id="settings-panel-scada-alarms" class="settings-panel hidden">
+      <div class="settings-section">
+        <div id="sca-msg" class="placeholder-msg">Loading…</div>
+        <div id="sca-form" class="hidden">
+          <div class="settings-card settings-pad">
+            <label class="ui-switch">
+              <input type="checkbox" id="sca-enabled" role="switch">
+              <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+              <span class="ui-switch-label">Alarm notifications on</span>
+            </label>
+            <p class="sca-hint">When off, alarms still show on SCADA Dashboard &rarr; Alarms, but no Pushover messages are sent.</p>
+            <div class="sum-set-head">Pushover</div>
+            <label class="sca-label" for="sca-token">App API token</label>
+            <input type="password" id="sca-token" class="ctrl-input" autocomplete="off" spellcheck="false">
+            <p class="sca-hint" id="sca-token-hint"></p>
+            <label class="sca-label" for="sca-app-url">WaterMark address (optional)</label>
+            <input type="url" id="sca-app-url" class="ctrl-input" placeholder="https://…" autocomplete="off">
+            <p class="sca-hint">Added to each message as a link, so a tap opens WaterMark to acknowledge.</p>
+          </div>
+          <div class="settings-card settings-pad">
+            <div class="sum-set-head">Pushover accounts</div>
+            <p class="sca-hint">Each person's user key is on their Pushover app's main screen (or pushover.net). A group key works too.</p>
+            <div id="sca-accounts"></div>
+            <button type="button" class="btn btn-secondary btn-sm" id="sca-add-account">+ Add Account</button>
+          </div>
+          <div class="settings-card settings-pad">
+            <div class="sum-set-head">Call order</div>
+            <p class="sca-hint">Step 1 gets the alarm at once. Each next step is called after its wait if no one has acknowledged it, and everyone before it gets the alarm again.</p>
+            <div id="sca-steps"></div>
+            <button type="button" class="btn btn-secondary btn-sm" id="sca-add-step">+ Add Step</button>
+            <div class="sum-set-row" style="margin-top:10px"><label for="sca-repeat">Then repeat to everyone every (0 = don't)</label>
+              <span class="sum-set-in"><input type="number" id="sca-repeat" class="ctrl-input ctrl-input-sm" min="0" max="240" step="1" inputmode="numeric"><span class="sum-unit">min</span></span></div>
+          </div>
+          <div id="sca-error" class="error-msg hidden"></div>
+          <button class="btn btn-save" id="sca-save-btn" style="width:100%;margin-top:12px">Save</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Water Orders panel -->
     <div id="settings-panel-water-orders" class="settings-panel hidden">
       <div class="settings-section">
@@ -2365,7 +2409,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.67</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.68</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>

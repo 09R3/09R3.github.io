@@ -158,6 +158,46 @@ sensor tiles, pump cards and trend charts; multi-tag trends; pump run-hour and
 reverse-flow totals; and power monitoring. Charts support drag-select statistics
 (high, low, difference, standard deviation).
 
+**SCADA Alarms** (SCADA Dashboard → Alarms tab; settings in Settings → Admin →
+SCADA Alarms) send Pushover messages when a plant needs attention:
+- **Set points** — one collapsible section per pumping plant (1–7) with the A
+  and B side Forebay, Trash Rack and Afterbay levels (high and low), building
+  temp (high only) and A-side Air Pressure (high and low), each next to its
+  live value (red when past an enabled set point). 0 or blank turns an alarm
+  off. Any user with SCADA access can change them; each change records who
+  (`scada_alarms`). Save is per plant.
+- **When an alarm fires** — the server checks the live values every 5 s. A
+  number alarm fires once the reading has stayed at or above its high set
+  point (or at or below its low one) for 1 minute; a reading that drops back
+  restarts the minute, and missing data (nothing for 5 min) neither raises nor
+  clears anything. Every pump's `MTR.Cntrl.Fail` and each side's `Skid.Fail`
+  alarm as soon as they turn true. An alarm stays open until its condition
+  clears; it won't fire again until then.
+- **Acknowledging** happens in WaterMark only (anyone with SCADA access; who
+  and when is saved). Pushover's own acknowledge feature is not used. Messages
+  go out at Pushover priority 1 (high), which skips the person's Pushover quiet
+  hours.
+- **Call order** — step 1 gets the alarm at once; each next step is called
+  after its wait (minutes) if no one has acknowledged it, and everyone before
+  it gets the alarm again; after the last step it can repeat to everyone every
+  N minutes (0 = don't). Paging stops when the alarm is acknowledged or clears.
+- **Settings** (supervisor / admin): an on/off switch (off still logs alarms on
+  the tab, but sends nothing — alarms raised while off are never paged later),
+  the Pushover app token (or `PUSHOVER_APP_TOKEN` in `.env`, which takes
+  priority), an optional WaterMark address added to each message as a link,
+  the Pushover accounts (name, user or group key, optional device, with Send
+  Test), and the call order (reorder with the arrows; the waits stay with
+  their position).
+- The tab lists open / unacknowledged alarms (Acknowledge, Acknowledge All) and
+  the last 100 alarms with who was messaged, any Pushover error, and who
+  acknowledged. The Alarms tab shows a red count of unacknowledged alarms.
+- Stored in `scada_alarms` (set points) and `scada_history` (one row per alarm:
+  times, value, set point, acknowledgement, and a `notifications` log);
+  settings in `app_settings` `scada_alarm_settings` / `scada_pushover_token`.
+  Endpoints: `GET /api/scada/alarms`, `PUT /api/scada/alarms/setpoints`,
+  `POST /api/scada/alarms/:id/ack` (`all` for every one),
+  `GET/PUT /api/settings/scada-alarms`, `POST /api/settings/scada-alarms/test`.
+
 Flow steps (A plants): each overview card shows **Current Step** from
 `<site>.Skid.Seq` (0 = no step). The plant page has a **Steps** section under
 Sensors with Step 1–5, each showing its flow (`Skid.Flw2`–`Skid.Flw6`), the
