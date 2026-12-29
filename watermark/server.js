@@ -1,4 +1,7 @@
 require('dotenv').config();
+// Prefer IPv4 when a host name has both: a server whose IPv6 route doesn't
+// actually work otherwise stalls on outbound HTTPS (e.g. Pushover) until timeout.
+require('dns').setDefaultResultOrder('ipv4first');
 const express      = require('express');
 const { Pool }     = require('pg');
 const bcrypt       = require('bcryptjs');
@@ -9619,6 +9622,27 @@ async function scadaAlarmSettings() {
   return _scadaAlarmCfg;
 }
 
+// Turns a fetch() network failure into something that says what went wrong —
+// fetch's own message is just "fetch failed" or "aborted due to timeout".
+function describeFetchError(e, url) {
+  let host = url;
+  try { host = new URL(url).host; } catch { /* keep url */ }
+  if (e?.name === 'TimeoutError' || e?.name === 'AbortError')
+    return `No answer from ${host} within 20 s — the server's outbound connection may be blocked or need a proxy`;
+  const c = e?.cause || e;
+  const list = Array.isArray(c?.errors) && c.errors.length ? c.errors : [c];   // AggregateError: one per address tried
+  const why = list.map(x => {
+    const code = x?.code || x?.name || 'error';
+    const addr = x?.address ? ` ${x.address}${x.port ? ':' + x.port : ''}` : '';
+    const hint = { ENOTFOUND: 'DNS lookup failed', EAI_AGAIN: 'DNS lookup timed out', ECONNREFUSED: 'connection refused',
+      ETIMEDOUT: 'connection timed out', UND_ERR_CONNECT_TIMEOUT: 'connection timed out', ENETUNREACH: 'network unreachable',
+      EHOSTUNREACH: 'host unreachable', ECONNRESET: 'connection reset', SELF_SIGNED_CERT_IN_CHAIN: 'certificate not trusted (proxy/firewall inspecting HTTPS?)',
+      UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'certificate not trusted (proxy/firewall inspecting HTTPS?)' }[code];
+    return `${hint || x?.message || code} (${code}${addr})`;
+  });
+  return `Could not reach ${host}: ${[...new Set(why)].join('; ')}`;
+}
+
 async function pushoverSend(token, account, msg) {
   const body = new URLSearchParams({
     token, user: account.user_key, title: msg.title.slice(0, 250), message: msg.message.slice(0, 1024),
@@ -9626,7 +9650,9 @@ async function pushoverSend(token, account, msg) {
   });
   if (account.device) body.set('device', account.device);
   if (msg.url) { body.set('url', msg.url); body.set('url_title', 'Open WaterMark to acknowledge'); }
-  const r = await fetch(PUSHOVER_API_URL, { method: 'POST', body, signal: AbortSignal.timeout(10000) });
+  let r;
+  try { r = await fetch(PUSHOVER_API_URL, { method: 'POST', body, signal: AbortSignal.timeout(20000) }); }
+  catch (e) { throw new Error(describeFetchError(e, PUSHOVER_API_URL)); }
   let j = {};
   try { j = await r.json(); } catch { /* not JSON */ }
   if (!r.ok || j.status !== 1) throw new Error((j.errors || []).join('; ') || `Pushover HTTP ${r.status}`);

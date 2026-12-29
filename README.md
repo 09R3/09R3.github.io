@@ -207,6 +207,11 @@ SCADA Alarms) send Pushover messages when a plant needs attention:
   Endpoints: `GET /api/scada/alarms`, `PUT /api/scada/alarms/setpoints`,
   `POST /api/scada/alarms/:id/ack` (`all` for every one),
   `GET/PUT /api/settings/scada-alarms`, `POST /api/settings/scada-alarms/test`.
+- Troubleshooting: the server (not the phone) has to reach
+  `https://api.pushover.net`. A failed Send Test names the cause (DNS, refused,
+  timed out, untrusted certificate). Outbound lookups prefer IPv4. To test from
+  the server: `docker exec watermark-beta node -e "fetch('https://api.pushover.net/1/messages.json',{method:'POST'}).then(r=>console.log('OK',r.status)).catch(e=>console.log('FAIL',e.cause||e))"`
+  — `OK 400` means it got through.
 
 Flow steps (A plants): each overview card shows **Current Step** from
 `<site>.Skid.Seq` (0 = no step). The plant page has a **Steps** section under
