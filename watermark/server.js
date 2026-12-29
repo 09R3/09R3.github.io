@@ -9593,7 +9593,15 @@ function scadaAlarmPlants() {
     plants.get(num).sides.push({
       site_id: site.id, side, name: site.name, influxSite: site.influxSite, pumps: site.pumps,
       pumpLabels: site.pumpLabels || {},
-      points: SCADA_ALARM_POINTS.filter(p => sensors.includes(p.point) && (!p.aOnly || side === 'A')),
+      points: [
+        ...SCADA_ALARM_POINTS.filter(p => sensors.includes(p.point) && (!p.aOnly || side === 'A')),
+        // A site's named Overview readings (scada-config.json "overviewRows", e.g.
+        // PP 7A's Downstream Level shown as CAWELO) get a high/low alarm under that name.
+        ...(site.overviewRows || [])
+          .filter(r => r.sensor && r.label && !SCADA_ALARM_POINTS.some(p => p.point === r.sensor))
+          .map(r => ({ point: r.sensor, label: r.label,
+            unit: r.unit || SCADA_CONFIG.sensorMeta?.[r.sensor]?.unit || '', high: true, low: true })),
+      ],
     });
   }
   return [...plants.values()].sort((a, b) => a.num - b.num)

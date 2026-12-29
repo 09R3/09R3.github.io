@@ -162,7 +162,9 @@ reverse-flow totals; and power monitoring. Charts support drag-select statistics
 SCADA Alarms) send Pushover messages when a plant needs attention:
 - **Set points** — one collapsible section per pumping plant (1–7) with the A
   and B side Forebay, Trash Rack and Afterbay levels (high and low), building
-  temp (high only) and A-side Air Pressure (high and low), each next to its
+  temp (high only), A-side Air Pressure (high and low), and any named
+  Overview reading from `overviewRows` in `scada-config.json` (PP 7A's
+  Downstream Level as **CAWELO**, high and low), each next to its
   live value (red when past an enabled set point). 0 or blank turns an alarm
   off. Any user with SCADA access can change them; each change records who
   (`scada_alarms`). Save is per plant.
