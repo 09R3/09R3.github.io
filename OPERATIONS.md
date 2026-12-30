@@ -143,6 +143,32 @@ credentials, then re-run.
 
 Beta is identical with `deploy-beta.sh` in `/mnt/user/appdata/watermark-beta`.
 
+### 4.1a GitHub token (private repository)
+
+The repository is private, so every deploy script (WaterMark `deploy.sh`,
+`deploy-beta.sh`, `deploy-check.sh`; FieldView `deploy.sh`, `deploy-beta.sh`)
+needs a **read-only fine-grained GitHub token**: GitHub → Settings → Developer
+settings → Personal access tokens → Fine-grained tokens; *Only select
+repositories* → this repo; Repository permissions → **Contents: Read-only**.
+
+Each script looks for it in this order and uses the first one found:
+1. the `GITHUB_TOKEN` environment variable
+2. `<appdata dir>/.github-token` (e.g. `/mnt/user/appdata/watermark-beta/.github-token`)
+3. `.github-token` in the folder above — one shared file for every app:
+   `/mnt/user/appdata/.github-token`
+
+```bash
+sudo nano /mnt/user/appdata/.github-token      # paste the token, save
+sudo chmod 600 /mnt/user/appdata/.github-token
+```
+
+git is given the token through a small `GIT_ASKPASS` helper the script writes
+to `<appdata dir>/.git-askpass.sh` (it holds no secret — it reads the token
+from the environment), so the token never lands in `.git/config` or on a
+command line; the `.env.example` download sends it as a header on stdin. With
+no token the script warns and the download fails fast rather than prompting.
+When the token expires or is revoked, make a new one and replace the file.
+
 ### 4.2 Routine deploy
 
 ```bash
