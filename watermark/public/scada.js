@@ -2287,6 +2287,7 @@ function renderScadaAlarms() {
       <p class="scada-al-note">An alarm is sent when a reading stays at or above its high set point (or at or below
         its low one) for 1 minute. 0 or blank turns that alarm off. Motor control fail and skid fail alarm as soon as they turn on.
         <span id="scada-al-commnote"></span></p>
+      <div id="scada-al-door" class="scada-al-door"></div>
       <div id="scada-al-plants"><div class="placeholder-msg">Loading…</div></div>
       <div class="scada-section-hdr">Recent alarms</div>
       <div id="scada-al-recent"><div class="placeholder-msg">Loading…</div></div>
@@ -2316,6 +2317,7 @@ function drawScadaAlarmPlants() {
   const box = el('scada-al-plants');
   if (!box || !_scadaAlarmData) return;
   _scadaAlarmPlantsDrawn = true;
+  drawScadaDoorCard();
   const open = new Set([...box.querySelectorAll('.list-section:not(.collapsed)')].map(s => s.dataset.plant));
   box.innerHTML = '';
   for (const plant of _scadaAlarmData.plants) {
@@ -2328,6 +2330,11 @@ function drawScadaAlarmPlants() {
         <td>${p.low ? `<input type="number" step="any" inputmode="decimal" class="ctrl-input ctrl-input-sm scada-al-in" data-al-lo
               value="${scadaAlarmSpVal(p.low_sp)}" placeholder="off" aria-label="${s.side} ${escHtml(p.label)} low set point">`
               : '<span class="scada-al-na">—</span>'}</td>
+      </tr>`).concat(`
+      <tr data-al-door="${escHtml(s.site_id)}">
+        <td class="scada-al-pt">${s.side} Door</td>
+        <td class="scada-al-live" data-al-door-live>—</td>
+        <td colspan="2" class="scada-al-na scada-al-door-note">Armed hours above</td>
       </tr>`)).join('');
     const last = plant.sides.flatMap(s => s.points).filter(p => p.updated_at)
       .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))[0];
@@ -2371,6 +2378,53 @@ function patchScadaAlarms() {
   }
 }
 
+// Door intrusion armed hours — one range for every plant, every day.
+// Validation: both times or neither (checked on the server too).
+const scadaTime12 = hm => { if (!hm) return ''; const [h, m] = hm.split(':').map(Number); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+function drawScadaDoorCard() {
+  const box = el('scada-al-door');
+  if (!box || !_scadaAlarmData) return;
+  const d = _scadaAlarmData.door || {};
+  box.innerHTML = `
+    <div class="scada-al-door-head">Door intrusion — armed hours</div>
+    <p class="scada-al-note">During these hours (every day, all plants) a door opening, or a door still open when they start,
+      alarms right away and keeps paging until acknowledged. Leave both blank to turn door alarms off; the same start and end = armed all day.</p>
+    <div class="scada-al-door-row">
+      <label>From <input type="time" class="ctrl-input ctrl-input-sm" id="scada-al-door-start" value="${escHtml(d.start || '')}"></label>
+      <label>to <input type="time" class="ctrl-input ctrl-input-sm" id="scada-al-door-end" value="${escHtml(d.end || '')}"></label>
+    </div>
+    <div class="scada-al-door-status" id="scada-al-door-status"></div>
+    <div class="error-msg hidden" id="scada-al-door-err"></div>
+    <button type="button" class="btn btn-save" id="scada-al-door-save">Save Armed Hours</button>`;
+  el('scada-al-door-save').addEventListener('click', e => saveScadaDoorSchedule(e.currentTarget));
+  patchScadaDoorStatus();
+}
+function patchScadaDoorStatus() {
+  const st = el('scada-al-door-status'), d = _scadaAlarmData?.door;
+  if (!st || !d) return;
+  const range = d.start && d.end ? (d.start === d.end ? 'all day' : `${scadaTime12(d.start)} – ${scadaTime12(d.end)}`) : '';
+  st.innerHTML = [
+    !range ? '<strong>Door alarms are off.</strong>'
+      : d.armed ? `<strong class="scada-al-txt-active">Armed now</strong> (${escHtml(range)})` : `Not armed now — arms at ${escHtml(scadaTime12(d.start))}`,
+    d.updated_by ? `Last changed by ${escHtml(d.updated_by)} · ${escHtml(scadaAlarmTime(d.updated_at))}` : '',
+  ].filter(Boolean).join(' · ');
+}
+async function saveScadaDoorSchedule(btn) {
+  const errEl = el('scada-al-door-err');
+  errEl.classList.add('hidden');
+  const start = el('scada-al-door-start').value, end = el('scada-al-door-end').value;
+  if (!!start !== !!end) { errEl.textContent = 'Enter both a start and an end time, or leave both blank to turn door alarms off.'; errEl.classList.remove('hidden'); return; }
+  const done = beginSave(btn);
+  try {
+    const r = await api('PUT', '/api/scada/alarms/door-schedule', { start, end });
+    _scadaAlarmData.door = r;
+    patchScadaDoorStatus();
+    showToast(start ? 'Armed hours saved' : 'Door alarms turned off', 'success');
+  } catch (err) {
+    errEl.textContent = err.message; errEl.classList.remove('hidden');
+  } finally { done(); }
+}
+
 function scadaAlarmItemHtml(a, withAck) {
   const active = !a.cleared_at;
   const sent = [...new Set((a.notifications || []).flatMap(n => n.sent || []))];
@@ -2410,6 +2464,13 @@ function patchScadaAlarmLists() {
   el('scada-al-ackall').classList.toggle('hidden', scadaAlarmUnacked() < 2);
   el('scada-al-recent').innerHTML = d.recent.length
     ? d.recent.map(a => scadaAlarmItemHtml(a, false)).join('') : '<div class="placeholder-msg">No alarms found.</div>';
+  patchScadaDoorStatus();
+  for (const plant of d.plants) for (const s of plant.sides) {
+    const cell = el('scada-al-plants').querySelector(`tr[data-al-door="${s.site_id}"] [data-al-door-live]`);
+    if (!cell) continue;
+    cell.textContent = s.door == null ? '—' : s.door ? 'Open' : 'Closed';
+    cell.classList.toggle('scada-al-over', s.door === true);
+  }
   // Per-plant count of open alarms in the section header
   for (const sec of el('scada-al-plants').querySelectorAll('.list-section')) {
     const plant = d.plants.find(p => String(p.num) === sec.dataset.plant);
@@ -2426,7 +2487,7 @@ async function saveScadaAlarmPlant(section, btn) {
   const errEl = section.querySelector('[data-al-err]');
   errEl.classList.add('hidden');
   const setpoints = [];
-  for (const tr of section.querySelectorAll('tr[data-al-site]')) {
+  for (const tr of section.querySelectorAll('tr[data-al-site]')) {   // door rows have no set points
     const hiIn = tr.querySelector('[data-al-hi]'), loIn = tr.querySelector('[data-al-lo]');
     const hi = hiIn.value.trim() === '' ? 0 : Number(hiIn.value), lo = !loIn || loIn.value.trim() === '' ? 0 : Number(loIn.value);
     const name = tr.querySelector('.scada-al-pt').textContent.trim();

@@ -175,6 +175,16 @@ SCADA Alarms) send Pushover messages when a plant needs attention:
   clears anything. Every pump's `MTR.Cntrl.Fail` and each side's `Skid.Fail`
   alarm as soon as they turn true. An alarm stays open until its condition
   clears; it won't fire again until then.
+- **Door Intrusion** — each side's `<site>.DoorIntrusion.State` (false/0 =
+  door open). One **armed hours** range for every plant, every day (Pacific),
+  set in the card above the plant sections by anyone with SCADA access (both
+  blank = off; a range can run past midnight; the same start and end = all
+  day). While armed, a door opening, or one still open when the armed hours
+  start, alarms at once. It latches: it stays active and keeps paging until
+  acknowledged, even if the door is shut again; it clears once acknowledged
+  and the door is closed (or the armed hours are over). Each plant section
+  shows each side's door as Open (red) / Closed. Stored in `app_settings`
+  `scada_door_schedule`; `PUT /api/scada/alarms/door-schedule`.
 - **Lost Communication** (on/off and minutes in Settings, default on at 15
   min) — fires when a plant side (1A, 1B …) has sent no data on any of its
   alarm tags for that long. If every plant goes quiet at once (InfluxDB or the

@@ -4794,3 +4794,13 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 #settings-panel-scada-alarms .btn-sm { min-height: 40px; }
 .sca-acct-grid .sca-label { margin: 0; font-size: 0.75rem; color: var(--text-dim); font-weight: 600; }
 .sca-acct-grid .sca-label .ctrl-input { margin-top: 3px; width: 100%; }
+/* SCADA Alarms → door intrusion armed hours */
+.scada-al-door { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+.scada-al-door-head { font-weight: 700; margin-bottom: 4px; }
+.scada-al-door .scada-al-note { margin: 0 0 8px; }
+.scada-al-door-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.scada-al-door-row label { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; }
+.scada-al-door-row .ctrl-input-sm { width: auto; min-width: 120px; }
+.scada-al-door-status { font-size: 0.85rem; color: var(--text-dim); margin-bottom: 8px; }
+.scada-al-door .btn-save { width: 100%; }
+.scada-al-door-note { font-size: 0.75rem; text-align: left !important; }

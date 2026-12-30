@@ -9532,6 +9532,34 @@ app.get('/api/scada/stream', requireAuth, requireScadaAccess, (req, res) => {
 const SCADA_ALARM_DELAY_MS  = 60 * 1000;
 const SCADA_ALARM_TICK_MS   = 5000;
 const SCADA_ALARM_SETTINGS_KEY = 'scada_alarm_settings';
+// Door intrusion: one armed time range for every plant, every day (Pacific).
+// Stored as {start:'HH:MM', end:'HH:MM', updated_by, updated_at}; both blank = off.
+const SCADA_DOOR_KEY = 'scada_door_schedule';
+const SCADA_DOOR_TAG = 'DoorIntrusion.State';          // <influxSite>.DoorIntrusion.State — false/0 = door open
+const SCADA_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const scadaDoorState = new Map();                     // site_id → { open: true|false|null, at }
+async function scadaDoorSchedule() {
+  const { rows } = await pool.query(`SELECT value FROM app_settings WHERE key = $1`, [SCADA_DOOR_KEY]);
+  try { return { start: '', end: '', ...JSON.parse(rows[0]?.value || '{}') }; } catch { return { start: '', end: '' }; }
+}
+const scadaHm = hm => { const [h, m] = String(hm).split(':').map(Number); return h * 60 + m; };
+const scadaPacificMinutes = (d = new Date()) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d).map(x => [x.type, x.value]));
+  return Number(p.hour) * 60 + Number(p.minute);
+};
+// Armed when now (Pacific) is in [start, end); a range past midnight wraps;
+// the same start and end = armed all day.
+function scadaDoorArmed(sch, d = new Date()) {
+  if (!SCADA_TIME_RE.test(sch.start || '') || !SCADA_TIME_RE.test(sch.end || '')) return false;
+  const now = scadaPacificMinutes(d), a = scadaHm(sch.start), b = scadaHm(sch.end);
+  return a === b ? true : a < b ? now >= a && now < b : now >= a || now < b;
+}
+const scadaHm12 = hm => { const [h, m] = hm.split(':').map(Number); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+// Booleans may come back as true/false, 1/0 or strings.
+const scadaBool = v => (v === true || v === 1 || v === '1' || v === 'true' || v === 'True' ? true
+  : v === false || v === 0 || v === '0' || v === 'false' || v === 'False' ? false
+  : typeof v === 'number' && isFinite(v) ? v >= 0.5 : null);
 const SCADA_PUSHOVER_TOKEN_KEY = 'scada_pushover_token';
 const PUSHOVER_API_URL = process.env.PUSHOVER_API_URL || 'https://api.pushover.net/1/messages.json';
 const SCADA_ALARM_ROLES = ['supervisor', 'admin'];   // Settings → SCADA Alarms
@@ -9730,7 +9758,10 @@ async function scadaAlarmTick() {
       for (const p of s.points) tags.push(`${s.influxSite}.${p.point}.SCL.PV`);
       for (const pump of s.pumps) tags.push(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
       tags.push(`${s.influxSite}.Skid.Fail`);
+      tags.push(`${s.influxSite}.${SCADA_DOOR_TAG}`);
     }
+    const doorSch = await scadaDoorSchedule();
+    const doorArmed = scadaDoorArmed(doorSch);
     let cur = {};
     try { cur = await scadaGetCurrent(tags); }
     catch (e) { console.warn('SCADA alarm check: InfluxDB query failed —', e.message); }   // counts as no data
@@ -9763,6 +9794,17 @@ async function scadaAlarmTick() {
       conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:skidfail`, alarm_type: 'skid_fail',
         label: 'Skid Fail', value: sv, setpoint: null, delay: 0, active: sv == null ? null : sv >= 0.5,
         message: `${plantName} — Skid.Fail is on.` });
+      // Door intrusion: State false = door open. Alarms at once while armed (also a
+      // door still open when the armed time starts) and latches: it stays open and
+      // keeps paging until acknowledged, even if the door is shut again.
+      const dRaw = cur[`${s.influxSite}.${SCADA_DOOR_TAG}`];
+      const closed = dRaw ? scadaBool(dRaw.v) : null;
+      const doorOpen = closed == null ? null : !closed;
+      scadaDoorState.set(s.site_id, { open: doorOpen, at: dRaw?.t || null });
+      conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:door`, alarm_type: 'door_intrusion',
+        label: 'Door Intrusion', value: null, setpoint: null, delay: 0, latch: true,
+        active: !doorArmed ? false : doorOpen,
+        message: `${plantName} — a door is open during armed hours (${doorArmed ? `${scadaHm12(doorSch.start)} – ${scadaHm12(doorSch.end)}` : ''}).` });
     }
 
     // Lost communication (Settings → SCADA Alarms: on/off and minutes)
@@ -9806,7 +9848,9 @@ async function scadaAlarmTick() {
       if (!c.active) {
         scadaAlarmPending.delete(c.key);
         const o = openByKey.get(c.key);
-        if (o) await pool.query(`UPDATE scada_history SET cleared_at = NOW(), next_notify_at = NULL WHERE history_id = $1`, [o.history_id]);
+        // Latching alarms (door intrusion) only clear once acknowledged.
+        if (o && !(c.latch && !o.acknowledged_at))
+          await pool.query(`UPDATE scada_history SET cleared_at = NOW(), next_notify_at = NULL WHERE history_id = $1`, [o.history_id]);
         continue;
       }
       if (openByKey.has(c.key)) continue;
@@ -9854,14 +9898,33 @@ app.get('/api/scada/alarms', requireAuth, requireScadaAccess, async (req, res) =
           return { point: pt.point, label: pt.label, unit: pt.unit, high: pt.high, low: pt.low,
             high_sp: sp ? Number(sp.high_sp) : 0, low_sp: sp ? Number(sp.low_sp) : 0,
             updated_by: sp?.updated_by || null, updated_at: sp?.updated_at || null };
-        }) })) }));
+        }),
+        door: scadaDoorState.get(s.site_id)?.open ?? null })) }));
+    const doorSch = await scadaDoorSchedule();
     const { rows: active } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
       WHERE cleared_at IS NULL OR acknowledged_at IS NULL ORDER BY triggered_at DESC LIMIT 200`);
     const { rows: recent } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
       ORDER BY triggered_at DESC LIMIT 100`);
     res.json({ enabled: !!cfg.enabled, ready: !!cfg.token && (cfg.steps || []).length > 0,
       influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000,
-      comm_enabled: cfg.comm_enabled !== false, comm_min: Number(cfg.comm_min) || 15, plants, active, recent });
+      comm_enabled: cfg.comm_enabled !== false, comm_min: Number(cfg.comm_min) || 15,
+      door: { start: doorSch.start || '', end: doorSch.end || '', updated_by: doorSch.updated_by || null,
+        updated_at: doorSch.updated_at || null, armed: scadaDoorArmed(doorSch) },
+      plants, active, recent });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Door intrusion armed time range (anyone with SCADA access, like set points).
+// Both blank = door alarms off; start = end = armed all day.
+app.put('/api/scada/alarms/door-schedule', requireAuth, requireScadaAccess, async (req, res) => {
+  const start = String(req.body?.start ?? '').trim(), end = String(req.body?.end ?? '').trim();
+  if ((start || end) && !(SCADA_TIME_RE.test(start) && SCADA_TIME_RE.test(end)))
+    return res.status(400).json({ error: 'Enter both a start and an end time (or leave both blank to turn door alarms off)' });
+  const val = { start, end, updated_by: req.user.full_name || req.user.username, updated_at: new Date().toISOString() };
+  try {
+    await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_DOOR_KEY, JSON.stringify(val)]);
+    res.json({ ...val, armed: scadaDoorArmed(val) });
   } catch (err) { handleErr(res, err); }
 });
 
