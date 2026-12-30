@@ -133,7 +133,7 @@
         Sign in with Microsoft 365
       </a>
       <div id="ms-login-error" class="error-msg hidden"></div>
-      <div class="login-version">v 3.51</div>
+      <div class="login-version">v 3.73</div>
     </div>
   </div>
 </div>
@@ -1123,86 +1123,159 @@
 
   <!-- ── Dirt Work ────────────────────────────────────────────────────────── -->
   <div id="screen-dirt-work" class="screen-content">
-    <div class="issue-toolbar">
-      <button class="btn btn-secondary btn-sm" id="dirt-show-resolved-btn">Show Resolved</button>
-      <button class="btn btn-save btn-sm" id="dirt-new-issue-btn">+ New Issue</button>
+    <!-- Map or List -->
+    <div id="dirt-main" class="dashboard-grid">
+      <button class="dash-tile" data-dirt-view="map">
+        <div class="dash-icon-wrap">
+          <span class="app-icon" style="width:28px;height:28px;-webkit-mask-image:url(/marv-site/icons/icon-map.svg);mask-image:url(/marv-site/icons/icon-map.svg)"></span>
+        </div>
+        <span class="dash-label">Map</span>
+        <span class="pm-last-label" id="dirt-tile-pending"></span>
+      </button>
+      <button class="dash-tile" data-dirt-view="list">
+        <div class="dash-icon-wrap">
+          <span class="app-icon" style="width:28px;height:28px;-webkit-mask-image:url(/marv-site/icons/icon-maintenance.svg);mask-image:url(/marv-site/icons/icon-maintenance.svg)"></span>
+        </div>
+        <span class="dash-label">List</span>
+        <span class="pm-last-label" id="dirt-tile-open"></span>
+      </button>
     </div>
 
-    <div class="issue-filter-bar">
-      <select id="dirt-filter-pool" class="ctrl-select"><option value="">All Pools</option></select>
-      <select id="dirt-filter-type" class="ctrl-select"><option value="">All Types</option></select>
-      <input type="search" id="dirt-filter-q" class="ctrl-input" placeholder="Search…">
+    <!-- Map -->
+    <div id="dirt-panel-map" class="maint-panel hidden">
+      <div class="spray-top">
+        <div class="seg-group" id="dirt-range">
+          <button class="seg-btn" data-range="7">7d</button>
+          <button class="seg-btn" data-range="30">30d</button>
+          <button class="seg-btn" data-range="6m">6 mo</button>
+          <button class="seg-btn" data-range="year">Year</button>
+          <button class="seg-btn" data-range="all">All</button>
+          <button class="seg-btn" data-range="custom">Custom</button>
+        </div>
+        <button class="spray-chip dirt-sync-chip" type="button">Synced</button>
+      </div>
+      <div class="spray-custom hidden" id="dirt-custom-row">
+        <label for="dirt-from">From</label>
+        <input type="date" id="dirt-from" class="ctrl-input ctrl-input-sm">
+        <label for="dirt-to">To</label>
+        <input type="date" id="dirt-to" class="ctrl-input ctrl-input-sm">
+      </div>
+      <div class="spray-wrap" id="dirt-wrap">
+        <div id="dirt-map" role="application" aria-label="Map of dirt work"></div>
+        <div class="dirt-key" id="dirt-key"></div>
+
+        <nav class="spray-actionbar dirt-actionbar" aria-label="Map tools">
+          <button type="button" data-dirt-mode="outline">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l9-3 6 7-4 9-11-3z"/><circle cx="5" cy="7" r="1.6" fill="currentColor"/><circle cx="14" cy="4" r="1.6" fill="currentColor"/><circle cx="20" cy="11" r="1.6" fill="currentColor"/><circle cx="16" cy="20" r="1.6" fill="currentColor"/><circle cx="5" cy="17" r="1.6" fill="currentColor"/></svg>
+            Outline
+          </button>
+          <button type="button" data-dirt-mode="point">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>
+            Point
+          </button>
+          <button type="button" id="dirt-locate-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+            My Location
+          </button>
+          <button type="button" id="dirt-history-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            History
+          </button>
+        </nav>
+
+        <div class="spray-drawbar hidden" id="dirt-drawbar">
+          <p class="dirt-draw-hint" id="dirt-draw-hint" aria-live="polite"></p>
+          <div class="spray-draw-actions">
+            <button id="dirt-undo-btn" class="btn btn-secondary" type="button">Undo Point</button>
+            <button id="dirt-gps-btn" class="btn btn-secondary" type="button">My Spot</button>
+            <button id="dirt-redo-btn" class="btn btn-secondary" type="button">Redo</button>
+            <button id="dirt-cancel-draw-btn" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="dirt-finish-btn" class="btn btn-primary" type="button" disabled>Add Details</button>
+          </div>
+        </div>
+
+        <!-- New entry details -->
+        <section class="spray-sheet hidden" id="dirt-form-sheet" aria-labelledby="dirt-form-title">
+          <form id="dirt-form" novalidate>
+            <div class="spray-sheet-head">
+              <h2 id="dirt-form-title">New Dirt Work</h2>
+              <span class="spray-acres" id="dirt-form-kind"></span>
+            </div>
+            <div class="two-col">
+              <div class="form-group"><label for="dirt-f-date">Date</label><input id="dirt-f-date" type="date" class="ctrl-input ctrl-input-sm"></div>
+              <div class="form-group"><label for="dirt-f-time">Time</label><input id="dirt-f-time" type="time" class="ctrl-input ctrl-input-sm"></div>
+            </div>
+            <div class="form-group">
+              <label for="dirt-f-by">Reported By</label>
+              <input id="dirt-f-by" class="ctrl-input" maxlength="100" autocomplete="off">
+            </div>
+            <div class="two-col">
+              <div class="form-group">
+                <label for="dirt-f-severity">Severity / Priority</label>
+                <select id="dirt-f-severity" class="ctrl-select"></select>
+              </div>
+              <div class="form-group">
+                <label for="dirt-f-type">Work Type</label>
+                <select id="dirt-f-type" class="ctrl-select"></select>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="dirt-f-pool">Pool</label>
+              <select id="dirt-f-pool" class="ctrl-select"></select>
+            </div>
+            <div class="form-group">
+              <label for="dirt-f-desc">Description</label>
+              <textarea id="dirt-f-desc" class="ctrl-textarea" rows="3" placeholder="What did you see? How big, how bad…"></textarea>
+            </div>
+            <div class="form-group">
+              <label>Photos</label>
+              <div class="dirt-photo-btns">
+                <button type="button" class="btn btn-secondary btn-sm" data-dirt-photo="camera">Take Photo</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-dirt-photo="library">Choose Photo</button>
+              </div>
+              <div class="dirt-thumbs" id="dirt-f-photos"></div>
+            </div>
+            <div class="error-msg hidden" id="dirt-form-error"></div>
+            <div class="spray-sheet-actions">
+              <button type="button" class="btn btn-secondary" id="dirt-discard-btn">Discard</button>
+              <button type="submit" class="btn btn-save" id="dirt-save-btn">Save</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- One entry (tapped on the map) -->
+        <section class="spray-sheet hidden" id="dirt-view-sheet" aria-labelledby="dirt-view-title">
+          <div class="spray-sheet-head">
+            <h2 id="dirt-view-title"></h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="dirt-view-close">Close</button>
+          </div>
+          <div id="dirt-view-body"></div>
+        </section>
+
+        <!-- History -->
+        <section class="spray-sheet hidden" id="dirt-history-sheet" aria-labelledby="dirt-history-title">
+          <div class="spray-sheet-head">
+            <h2 id="dirt-history-title">History</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="dirt-history-close">Close</button>
+          </div>
+          <p class="spray-hint" id="dirt-history-summary"></p>
+          <ul class="spray-history-list dirt-history-list" id="dirt-history-list"></ul>
+        </section>
+      </div>
     </div>
 
-    <div id="dirt-new-issue-form" class="form-card hidden">
-      <div class="two-col">
-        <div class="form-group">
-          <label>Pool</label>
-          <select id="dirt-issue-pool" class="ctrl-select">
-            <option value="">Select pool…</option>
-            <option value="1">Pool 1</option>
-            <option value="2">Pool 2</option>
-            <option value="3">Pool 3</option>
-            <option value="4">Pool 4</option>
-            <option value="5">Pool 5</option>
-            <option value="6">Pool 6</option>
-            <option value="7">Pool 7</option>
-            <option value="8">Pool 8</option>
-          </select>
+    <!-- List -->
+    <div id="dirt-panel-list" class="maint-panel hidden">
+      <div class="dirt-list-top">
+        <div class="seg-group" id="dirt-list-filter">
+          <button class="seg-btn" data-show="open">Open</button>
+          <button class="seg-btn" data-show="repaired">Repaired</button>
+          <button class="seg-btn" data-show="all">All</button>
         </div>
-        <div class="form-group">
-          <label>Work Type</label>
-          <select id="dirt-issue-type" class="ctrl-select">
-            <option value="">Select type…</option>
-            <option value="Grading">Grading</option>
-            <option value="Washout">Washout</option>
-            <option value="Berm Work">Berm Work</option>
-            <option value="Vegetation Removal">Vegetation Removal</option>
-            <option value="Other">Other</option>
-          </select>
-        </div>
+        <button class="spray-chip dirt-sync-chip" type="button">Synced</button>
       </div>
-      <div class="form-group">
-        <label>Description</label>
-        <textarea id="dirt-issue-desc" class="ctrl-textarea" rows="3" placeholder="Describe the issue…"></textarea>
-      </div>
-      <div class="form-group">
-        <label>Location Notes</label>
-        <input type="text" id="dirt-issue-location" class="ctrl-input" placeholder="e.g. Pool 3 – north berm">
-      </div>
-      <div class="form-group">
-        <label>Assigned To</label>
-        <select id="dirt-issue-assigned" class="ctrl-select"></select>
-      </div>
-      <div class="form-group">
-        <label>Reported Date</label>
-        <input type="date" id="dirt-issue-date" class="ctrl-input ctrl-input-sm">
-      </div>
-      <div class="form-group">
-        <label>GPS Location</label>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="btn btn-secondary btn-sm" id="dirt-new-loc-btn">&#x1F4CD; Use My Location</button>
-          <button type="button" class="btn btn-secondary btn-sm hidden" id="dirt-new-map-btn">&#x1F5FA; View / Change on Map</button>
-          <span id="dirt-new-coords" style="font-size:0.78rem;color:var(--text-dim)"></span>
-        </div>
-      </div>
-      <div class="form-group">
-        <label>Photo(s)</label>
-        <button type="button" class="btn btn-secondary btn-sm" id="dirt-new-photo-btn">Add Photo(s)</button>
-        <div id="dirt-new-photo-list" style="margin-top:6px"></div>
-      </div>
-      <div class="form-group">
-        <label>Notes</label>
-        <textarea id="dirt-issue-notes" class="ctrl-textarea" rows="2" placeholder="Additional notes…"></textarea>
-      </div>
-      <div id="dirt-new-error" class="error-msg hidden"></div>
-      <div class="two-col">
-        <button class="btn btn-secondary" id="dirt-cancel-btn">Cancel</button>
-        <button class="btn btn-save" id="dirt-submit-btn">Submit Issue</button>
-      </div>
+      <div id="dirt-list-body"><div class="placeholder-msg">Loading…</div></div>
     </div>
-
-    <div id="dirt-issue-list"></div>
   </div><!-- /screen-dirt-work -->
 
   <!-- ── Pesticides ───────────────────────────────────────────────────────── -->
@@ -1654,6 +1727,12 @@
 
     <!-- Category tiles -->
     <div id="report-main" class="dashboard-grid">
+      <div class="dash-tile" data-report-cat="daily">
+        <div class="dash-icon-wrap">
+          <span class="app-icon" style="width:28px;height:28px;-webkit-mask-image:url(/marv-site/icons/icon-reports.svg);mask-image:url(/marv-site/icons/icon-reports.svg)"></span>
+        </div>
+        <div class="dash-label">Summary</div>
+      </div>
       <div class="dash-tile" data-report-cat="vehicles">
         <div class="dash-icon-wrap">
           <span class="app-icon" style="width:28px;height:28px;-webkit-mask-image:url(/marv-site/icons/icon-vehicles.svg);mask-image:url(/marv-site/icons/icon-vehicles.svg)"></span>
@@ -1819,6 +1898,38 @@
 
     <!-- Pumping Plant panel: usage from the pump hour, compressor hour, PG&E and
          power monitor meters, laid out like the SCADA dashboard -->
+    <!-- Summary: Daily tab = one day's readings with anything odd flagged (buildDailySummary in
+         server.js); Monthly tab = the month's flags, totals and staff gauge ranges (buildMonthlySummary) -->
+    <div id="report-panel-daily" class="maint-panel hidden">
+      <div class="report-toolbar">
+        <div class="seg-group" id="ds-mode-seg">
+          <button class="seg-btn active" data-val="daily">Daily</button>
+          <button class="seg-btn" data-val="monthly">Monthly</button>
+        </div>
+        <!-- Hides the flag warnings on both tabs and in every export (CSV, Excel, PDF) -->
+        <label class="ui-switch" style="margin-left:auto">
+          <input type="checkbox" id="ds-hide-flags" role="switch">
+          <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+          <span class="ui-switch-label">Hide flags</span>
+        </label>
+      </div>
+      <div class="report-toolbar" id="ds-daily-bar">
+        <button class="btn btn-secondary btn-sm" id="ds-prev" title="Previous day" aria-label="Previous day">&#8592;</button>
+        <input type="date" id="ds-date" class="ctrl-input ctrl-input-sm">
+        <button class="btn btn-secondary btn-sm" id="ds-next" title="Next day" aria-label="Next day">&#8594;</button>
+        <button class="btn btn-secondary btn-sm" id="ds-today">Today</button>
+        <button class="btn btn-secondary btn-sm" id="ds-export-btn" style="margin-left:auto"><span class="app-icon" style="width:14px;height:14px;-webkit-mask-image:url(/marv-site/icons/icon-download.svg);mask-image:url(/marv-site/icons/icon-download.svg)"></span> Export</button>
+      </div>
+      <div class="report-toolbar hidden" id="ms-bar">
+        <button class="btn btn-secondary btn-sm" id="ms-prev" title="Previous month" aria-label="Previous month">&#8592;</button>
+        <input type="month" id="ms-month" class="ctrl-input ctrl-input-sm">
+        <button class="btn btn-secondary btn-sm" id="ms-next" title="Next month" aria-label="Next month">&#8594;</button>
+        <button class="btn btn-secondary btn-sm" id="ms-export-btn" style="margin-left:auto"><span class="app-icon" style="width:14px;height:14px;-webkit-mask-image:url(/marv-site/icons/icon-download.svg);mask-image:url(/marv-site/icons/icon-download.svg)"></span> Export</button>
+      </div>
+      <div id="ds-output"><div class="placeholder-msg">Loading…</div></div>
+      <div id="ms-output" class="hidden"><div class="placeholder-msg">Loading…</div></div>
+    </div>
+
     <div id="report-panel-pp" class="maint-panel hidden">
       <div class="scada-plant-pills" id="ppr-plants"></div>
       <div class="report-toolbar">
@@ -1880,6 +1991,7 @@
               <div class="canal-ms-actions">
                 <button type="button" class="btn btn-secondary btn-xs" id="canal-month-ms-all">All</button>
                 <button type="button" class="btn btn-secondary btn-xs" id="canal-month-ms-none">None</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="canal-month-ms-read" title="Select the ones with a reading this month">If Read</button>
               </div>
               <div id="canal-month-ms-options"></div>
             </div>
@@ -2007,7 +2119,7 @@
           <span>Staff Gauges</span><span class="settings-chevron">›</span>
         </button>
       </div>
-      <div class="settings-menu-card hidden" id="settings-admin-section">
+      <div class="settings-menu-card hidden" id="settings-tools-section">
         <div class="settings-menu-label">Tools</div>
         <button class="settings-menu-row" data-panel="gps-selector">
           <span>GPS Location Selector</span><span class="settings-chevron">›</span>
@@ -2015,7 +2127,18 @@
         <button class="settings-menu-row hidden" id="settings-scada-roles-row" data-panel="scada-roles">
           <span>SCADA Access</span><span class="settings-chevron">›</span>
         </button>
+      </div>
+      <div class="settings-menu-card hidden" id="settings-admin-section">
         <div class="settings-menu-label">Admin</div>
+        <button class="settings-menu-row" data-panel="time-off">
+          <span>Time Off Settings</span><span class="settings-chevron">›</span>
+        </button>
+        <button class="settings-menu-row" data-panel="summary">
+          <span>Summary Settings</span><span class="settings-chevron">›</span>
+        </button>
+        <button class="settings-menu-row hidden" id="settings-scada-alarms-row" data-panel="scada-alarms">
+          <span>SCADA Alarms</span><span class="settings-chevron">›</span>
+        </button>
         <button class="settings-menu-row" data-panel="bugreports">
           <span>Bug Reports</span><span class="settings-chevron">›</span>
         </button>
@@ -2142,6 +2265,107 @@
       </div>
     </div>
 
+    <!-- Time Off Settings panel -->
+    <div id="settings-panel-time-off" class="settings-panel hidden">
+      <div class="settings-section">
+        <p style="font-size:0.85rem;color:var(--text-dim);margin:0 0 12px">
+          Choose who HR → Time Off Request emails are sent to. Only supervisors and
+          admins with an email address on their user account can be picked.
+        </p>
+        <div id="to-settings-list" class="settings-card" style="padding:4px 0">
+          <div class="placeholder-msg">Loading…</div>
+        </div>
+        <button class="btn btn-save" id="to-settings-save-btn" style="margin-top:12px;width:100%">Save</button>
+      </div>
+    </div>
+
+    <!-- Summary Settings panel: the limits Reports → Summary flags readings at -->
+    <div id="settings-panel-summary" class="settings-panel hidden">
+      <div class="settings-section">
+        <p style="font-size:0.85rem;color:var(--text-dim);margin:0 0 12px">
+          What Reports &rarr; Summary flags as out of the ordinary. Changes apply to days
+          built from now on; finished days keep the limits they were built with until refreshed.
+        </p>
+        <div class="settings-card settings-pad" id="sum-settings-form">
+          <div class="sum-set-head">Totalizer (canal turnouts &amp; wells)</div>
+          <div class="sum-set-row"><label for="sum-totalizer_tol_pct">Flag when off from what the CFS implies by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_tol_pct" class="ctrl-input ctrl-input-sm" step="1" inputmode="decimal"><span class="sum-unit">%</span></span></div>
+          <div class="sum-set-row"><label for="sum-totalizer_min_af">…and by at least</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_min_af" class="ctrl-input ctrl-input-sm" step="0.1" inputmode="decimal"><span class="sum-unit">AF</span></span></div>
+          <div class="sum-set-row"><label for="sum-totalizer_max_days">Only check when the last reading is within</label>
+            <span class="sum-set-in"><input type="number" id="sum-totalizer_max_days" class="ctrl-input ctrl-input-sm" step="1" inputmode="numeric"><span class="sum-unit">days</span></span></div>
+          <div class="sum-set-head">Staff gauges</div>
+          <div class="sum-set-row"><label for="sum-gauge_jump_ft">Flag a change from the last reading of more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-gauge_jump_ft" class="ctrl-input ctrl-input-sm" step="0.1" inputmode="decimal"><span class="sum-unit">ft</span></span></div>
+          <div class="sum-set-head">Water order vs read</div>
+          <div class="sum-set-row"><label for="sum-order_tol_cfs">Flag when read CFS is off from ordered by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-order_tol_cfs" class="ctrl-input ctrl-input-sm" step="0.5" inputmode="decimal"><span class="sum-unit">cfs</span></span></div>
+          <div class="sum-set-row"><label for="sum-order_tol_pct">…and by more than</label>
+            <span class="sum-set-in"><input type="number" id="sum-order_tol_pct" class="ctrl-input ctrl-input-sm" step="1" inputmode="decimal"><span class="sum-unit">%</span></span></div>
+          <div class="sum-set-head">Daily copy</div>
+          <div class="sum-set-row"><label for="sum-snapshot_time">Save the day's report at</label>
+            <span class="sum-set-in"><input type="time" id="sum-snapshot_time" class="ctrl-input ctrl-input-sm"><span class="sum-unit"></span></span></div>
+        </div>
+        <div id="sum-settings-msg" class="placeholder-msg hidden"></div>
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <button class="btn btn-secondary" id="sum-settings-defaults-btn" style="flex:1">Use Defaults</button>
+          <button class="btn btn-save" id="sum-settings-save-btn" style="flex:2">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCADA Alarms panel (supervisor / admin): Pushover accounts, call order, on/off.
+         Set points are on SCADA Dashboard → Alarms. See "SCADA Alarms" in server.js. -->
+    <div id="settings-panel-scada-alarms" class="settings-panel hidden">
+      <div class="settings-section">
+        <div id="sca-msg" class="placeholder-msg">Loading…</div>
+        <div id="sca-form" class="hidden">
+          <div class="settings-card settings-pad">
+            <label class="ui-switch">
+              <input type="checkbox" id="sca-enabled" role="switch">
+              <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+              <span class="ui-switch-label">Alarm notifications on</span>
+            </label>
+            <p class="sca-hint">When off, alarms still show on SCADA Dashboard &rarr; Alarms, but no Pushover messages are sent.</p>
+            <div class="sum-set-head">Pushover</div>
+            <label class="sca-label" for="sca-token">App API token</label>
+            <input type="password" id="sca-token" class="ctrl-input" autocomplete="off" spellcheck="false">
+            <p class="sca-hint" id="sca-token-hint"></p>
+            <label class="sca-label" for="sca-app-url">WaterMark address (optional)</label>
+            <input type="url" id="sca-app-url" class="ctrl-input" placeholder="https://…" autocomplete="off">
+            <p class="sca-hint">Added to each message as a link, so a tap opens WaterMark to acknowledge.</p>
+          </div>
+          <div class="settings-card settings-pad">
+            <div class="sum-set-head">Lost communication</div>
+            <label class="ui-switch">
+              <input type="checkbox" id="sca-comm-enabled" role="switch">
+              <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+              <span class="ui-switch-label">Alarm when a plant stops sending data</span>
+            </label>
+            <div class="sum-set-row"><label for="sca-comm-min">Alarm after no data for</label>
+              <span class="sum-set-in"><input type="number" id="sca-comm-min" class="ctrl-input ctrl-input-sm" min="5" max="240" step="1" inputmode="numeric"><span class="sum-unit">min</span></span></div>
+            <p class="sca-hint">Checked for each plant side (1A, 1B …). If every plant goes quiet at once (InfluxDB or the pollers down), one "All plants" alarm is sent instead.</p>
+          </div>
+          <div class="settings-card settings-pad">
+            <div class="sum-set-head">Pushover accounts</div>
+            <p class="sca-hint">Each person's user key is on their Pushover app's main screen (or pushover.net). A group key works too.</p>
+            <div id="sca-accounts"></div>
+            <button type="button" class="btn btn-secondary btn-sm" id="sca-add-account">+ Add Account</button>
+          </div>
+          <div class="settings-card settings-pad">
+            <div class="sum-set-head">Call order</div>
+            <p class="sca-hint">Step 1 gets the alarm at once. Set how many minutes each next step waits after the one before it; if no one has acknowledged by then, that person is added and everyone before them gets the alarm again.</p>
+            <div id="sca-steps"></div>
+            <button type="button" class="btn btn-secondary btn-sm" id="sca-add-step">+ Add Step</button>
+            <div class="sum-set-row" style="margin-top:10px"><label for="sca-repeat">Then repeat to everyone every (0 = don't)</label>
+              <span class="sum-set-in"><input type="number" id="sca-repeat" class="ctrl-input ctrl-input-sm" min="0" max="240" step="1" inputmode="numeric"><span class="sum-unit">min</span></span></div>
+          </div>
+          <div id="sca-error" class="error-msg hidden"></div>
+          <button class="btn btn-save" id="sca-save-btn" style="width:100%;margin-top:12px">Save</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Water Orders panel -->
     <div id="settings-panel-water-orders" class="settings-panel hidden">
       <div class="settings-section">
@@ -2162,6 +2386,8 @@
             </div>
             <div class="wo-import-row">
               <button type="button" class="btn btn-secondary btn-sm" id="wo-pdf-btn">Import from PDF</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="wo-nochange-btn"
+                      title="Fill in the previous day's order for this date">No Changes</button>
               <span class="wo-import-hint">Fills the form below — nothing is saved until you press Save.</span>
             </div>
             <div id="wo-import-result" class="wo-import-result hidden"></div>
@@ -2194,7 +2420,7 @@
     <div id="settings-panel-appinfo" class="settings-panel hidden">
       <div class="settings-section">
         <div class="settings-card">
-          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.51</span></div>
+          <div class="settings-row"><span class="settings-label">Version</span><span class="settings-value" id="appinfo-version-tap" style="cursor:default">v 3.73</span></div>
           <div class="settings-row"><span class="settings-label">Last Sync</span><span id="settings-last-sync" class="settings-value">—</span></div>
           <div class="settings-row"><span class="settings-label">Database</span><span id="settings-db-status" class="settings-value">—</span></div>
         </div>
@@ -2679,6 +2905,7 @@
             </div>
             <div id="tor-error" class="error-msg hidden"></div>
             <button class="btn btn-save" id="tor-submit-btn" disabled>Send Email</button>
+            <div class="tor-send-hint" id="tor-send-hint">Add a date range above to send.</div>
           </div>
         </div>
       </div>
@@ -3262,11 +3489,83 @@
         <label for="canal-adjust-input">Corrected Reading (AF)</label>
         <input type="number" step="any" inputmode="decimal" id="canal-adjust-input" class="ctrl-input">
       </div>
+      <div class="form-group">
+        <label for="canal-adjust-reason">Reason for change <span class="req-star">*</span></label>
+        <textarea id="canal-adjust-reason" class="ctrl-textarea" rows="2" placeholder="Brief reason (required)"></textarea>
+      </div>
       <div id="canal-adjust-error" class="error-msg hidden"></div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" id="canal-adjust-clear">Use Original</button>
       <button class="btn btn-save" id="canal-adjust-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Canal reading edit (History → ✎). Water planners / supervisors / admins any
+     reading; others their own within 24 h. Totalizer edits go to adjusted_af. -->
+<div id="canal-edit-modal" class="modal-overlay hidden">
+  <div class="modal-card" style="max-width:460px;width:calc(100vw - 32px)">
+    <div class="modal-header">
+      <h2>Edit Reading</h2>
+      <button class="modal-close" id="canal-edit-close">&times;</button>
+    </div>
+    <div class="modal-body" id="canal-edit-body">
+      <div class="canal-adjust-meta" id="canal-edit-meta"></div>
+      <div class="ce-grid">
+        <div class="form-group"><label for="ce-date">Date</label>
+          <input type="date" id="ce-date" class="ctrl-input ctrl-input-sm"></div>
+        <div class="form-group"><label for="ce-time">Time</label>
+          <input type="time" id="ce-time" class="ctrl-input ctrl-input-sm"></div>
+      </div>
+      <div class="form-group ce-f" data-f="flow"><label for="ce-flow">Flow (cfs)</label>
+        <input type="number" id="ce-flow" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="totalizer"><label for="ce-totalizer">Totalizer (AF)</label>
+        <input type="number" id="ce-totalizer" class="ctrl-input" step="any" inputmode="decimal">
+        <div class="ce-hint" id="ce-totalizer-hint"></div></div>
+      <div class="form-group ce-f" data-f="gate"><label for="ce-gate">Gate Setting</label>
+        <input type="text" id="ce-gate" class="ctrl-input" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="head"><label for="ce-head" id="ce-head-label">Head (ft)</label>
+        <input type="number" id="ce-head" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group ce-f" data-f="derived"><label for="ce-derived">Derived Flow (cfs)</label>
+        <input type="number" id="ce-derived" class="ctrl-input" step="any" inputmode="decimal"></div>
+      <div class="form-group"><label for="ce-notes">Notes</label>
+        <textarea id="ce-notes" class="ctrl-textarea" rows="2"></textarea></div>
+      <div class="ce-stamp">
+        <div class="form-group"><label for="ce-adj-by">Adjusted By</label>
+          <input type="text" id="ce-adj-by" class="ctrl-input" readonly tabindex="-1"></div>
+        <div class="ce-grid">
+          <div class="form-group"><label for="ce-adj-date">Adjusted Date</label>
+            <input type="date" id="ce-adj-date" class="ctrl-input ctrl-input-sm" readonly tabindex="-1"></div>
+          <div class="form-group"><label for="ce-adj-time">Adjusted Time</label>
+            <input type="time" id="ce-adj-time" class="ctrl-input ctrl-input-sm" readonly tabindex="-1"></div>
+        </div>
+      </div>
+      <div class="form-group"><label for="ce-adj-note">Adjustment Note <span class="req-star">*</span></label>
+        <textarea id="ce-adj-note" class="ctrl-textarea" rows="4"></textarea>
+        <div class="ce-hint">The previous reading is filled in — add a brief reason after "Reason:".</div></div>
+      <div id="canal-edit-error" class="error-msg hidden"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="canal-edit-cancel">Cancel</button>
+      <button class="btn btn-save" id="canal-edit-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Pumping Plant save check: readings that went backwards or are way off -->
+<div id="pp-check-modal" class="modal-overlay hidden">
+  <div class="modal-card" style="max-width:440px;width:calc(100vw - 32px)">
+    <div class="modal-header">
+      <h2>&#9888; Check These Readings</h2>
+    </div>
+    <div class="modal-body">
+      <p class="pp-check-intro" id="pp-check-intro"></p>
+      <ul class="pp-check-list" id="pp-check-list"></ul>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="pp-check-edit">Edit Readings</button>
+      <button class="btn btn-save" id="pp-check-save">Save Anyway</button>
     </div>
   </div>
 </div>
@@ -3434,6 +3733,27 @@
 
 <!-- Toast notification -->
 <div id="toast" class="toast hidden"></div>
+
+<!-- Daily Summary: link water order lines to the canal structures that carry them -->
+<div id="ds-links-modal" class="modal-overlay hidden">
+  <div class="modal-card" style="max-width:640px">
+    <div class="modal-header">
+      <h2>Link Water Order Lines</h2>
+      <button class="modal-close" id="ds-links-close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:0.85rem;color:var(--text-dim);margin:0 0 10px">
+        Pick the canal structure(s) whose readings make up each water order line. The
+        Daily Summary compares the ordered CFS with the CFS read there that day.
+      </p>
+      <div id="ds-links-body"><div class="placeholder-msg">Loading…</div></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="ds-links-cancel">Cancel</button>
+      <button class="btn btn-save" id="ds-links-save">Save</button>
+    </div>
+  </div>
+</div>
 
 <script src="app.js"></script>
 <script src="scada.js"></script>

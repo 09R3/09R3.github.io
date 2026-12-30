@@ -209,6 +209,19 @@ function scadaSelFmt(v, extra = 0) {
   return Number(v).toFixed(dp + extra);
 }
 
+// Seconds an on/off (stepped) series was on between lo and hi: each point's
+// value holds until the next point. null when the series has no points there.
+function scadaOnSeconds(dataset, lo, hi) {
+  const pts = (dataset.data || []).filter(p => p?.x != null && p.y != null);
+  let on = 0, any = false;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = Math.max(pts[i].x, lo), b = Math.min(pts[i + 1].x, hi);
+    if (b <= a) continue;
+    any = true;
+    if (pts[i].y >= 0.5) on += (b - a) / 1000;
+  }
+  return any ? on : null;
+}
 function scadaSelStatsEl(canvas) {
   const wrap = canvas.closest('.scada-chart-wrap') || canvas.parentElement;
   let box = wrap.nextElementSibling;
@@ -249,9 +262,19 @@ function renderScadaSelStats(canvas, chart) {
     }));
     if (!isFinite(lo)) { box.innerHTML = '<div class="scada-sel-hint">No data to summarise.</div>'; return; }
   }
-  const rows = [];
+  const rows = [], onRows = [];
   chart.data.datasets.forEach(ds => {
-    if (ds.yAxisID === 'yStatus') return;      // on/off band — stats not meaningful
+    if (ds.yAxisID === 'yStatus') {            // on/off band — report time on instead
+      const on = scadaOnSeconds(ds, lo, hi);
+      if (on == null) return;
+      const pct = hi > lo ? Math.round(on * 1000 / (hi - lo) * 100) : 0;
+      onRows.push(`<tr>
+        <td><span class="scada-sel-swatch" style="background:${escHtml(String(ds.borderColor))}"></span>${escHtml(ds.label || '')}</td>
+        <td class="report-num"><strong>${fmtStepTime(on)}</strong></td>
+        <td class="report-num">${pct}%</td>
+      </tr>`);
+      return;
+    }
     const s = scadaSelStats(ds, lo, hi);
     if (!s) return;
     rows.push(`<tr>
@@ -264,7 +287,7 @@ function renderScadaSelStats(canvas, chart) {
       <td class="report-num">${s.n}</td>
     </tr>`);
   });
-  if (!rows.length) { box.innerHTML = '<div class="scada-sel-hint">No data points in that span.</div>'; return; }
+  if (!rows.length && !onRows.length) { box.innerHTML = '<div class="scada-sel-hint">No data points in that span.</div>'; return; }
 
   const fmtT = ms => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const mins = Math.round((hi - lo) / 60000);
@@ -275,11 +298,14 @@ function renderScadaSelStats(canvas, chart) {
       ${sel ? '<button class="btn btn-secondary btn-xs scada-sel-clear">Clear</button>'
             : '<span class="scada-sel-span">drag to measure a span</span>'}
     </div>
-    <div class="scada-sel-tablewrap"><table class="report-table scada-sel-table">
+    ${rows.length ? `<div class="scada-sel-tablewrap"><table class="report-table scada-sel-table">
       <thead><tr><th>Series</th><th class="report-num">High</th><th class="report-num">Low</th>
         <th class="report-num">Diff</th><th class="report-num">Std Dev</th>
         <th class="report-num">Mean</th><th class="report-num">Pts</th></tr></thead>
-      <tbody>${rows.join('')}</tbody></table></div>`;
+      <tbody>${rows.join('')}</tbody></table></div>` : ''}
+    ${onRows.length ? `<div class="scada-sel-tablewrap"><table class="report-table scada-sel-table">
+      <thead><tr><th>On / Active</th><th class="report-num">Time</th><th class="report-num">Of span</th></tr></thead>
+      <tbody>${onRows.join('')}</tbody></table></div>` : ''}`;
   // Clearing reverts to whole-chart stats rather than blanking the panel.
   box.querySelector('.scada-sel-clear')?.addEventListener('click', () => {
     chart.$scadaSel = null;
@@ -358,9 +384,10 @@ async function drawScadaChart(canvas, tagPaths, range) {
     await loadScadaVendor();
     const qs = scadaRangeQS(range);
 
-    // Separate regular tag paths from synthetic computed-sum tags
-    const regPaths = tagPaths.filter(p => !p.startsWith('~sum~'));
+    // Separate regular tag paths from synthetic computed-sum and step tags
+    const regPaths = tagPaths.filter(p => !p.startsWith('~sum~') && !p.startsWith('~step~'));
     const sumTags  = tagPaths.filter(p =>  p.startsWith('~sum~'));
+    const stepTags = tagPaths.filter(p =>  p.startsWith('~step~'));
 
     let series = {};
     if (regPaths.length === 1) {
@@ -382,14 +409,28 @@ async function drawScadaChart(canvas, tagPaths, range) {
       series[sumTag] = [...pts.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1);
     }
 
+    // Step tags: 1 while the plant's Skid.Seq equals that step, else 0. One
+    // Seq history per plant serves all of its steps.
+    if (stepTags.length) {
+      const seqPaths = [...new Set(stepTags.map(t => parseStepTag(t)?.seqPath).filter(Boolean))];
+      const r = await api('GET', `/api/scada/history?tags=${encodeURIComponent(seqPaths.join(','))}&${qs}`);
+      const s = r.series || {};
+      for (const t of stepTags) {
+        const st = parseStepTag(t);
+        if (st) series[t] = (s[st.seqPath] || []).map(([ts, v]) => [ts, Math.round(Number(v)) === st.n ? 1 : 0]);
+      }
+    }
+
     if (_scadaChartKey !== key) return; // selection changed while fetching
 
     const c = scadaThemeColors();
     const single = tagPaths.length === 1;
-    const anyStatus = tagPaths.some(p => SCADA_STATUS_RE.test(p));
+    const isStatusTag = p => SCADA_STATUS_RE.test(p) || p.startsWith('~step~');
+    const anyStatus = tagPaths.some(isStatusTag);
+    const allStatus = tagPaths.every(isStatusTag);
     const datasets = tagPaths.map((p, i) => {
       const color = SCADA_COLORS[i % SCADA_COLORS.length];
-      const status = SCADA_STATUS_RE.test(p);
+      const status = isStatusTag(p);
       if (status) {
         // On/off state: filled stepped band on a hidden 0–1 axis so it reads as a
         // solid bar while running (empty when off) and never distorts the level scale.
@@ -429,7 +470,8 @@ async function drawScadaChart(canvas, tagPaths, range) {
         scales: {
           x: { type: 'time', time: { tooltipFormat: 'MMM d, h:mm a' },
                ticks: { color: c.dim, maxTicksLimit: 8, autoSkip: true }, grid: { color: c.grid } },
-          y: { ticks: { color: c.dim }, grid: { color: c.grid } },
+          // Only on/off bands plotted → the value axis has nothing to show
+          y: { display: !allStatus, ticks: { color: c.dim }, grid: { color: c.grid } },
           ...(anyStatus ? { yStatus: { display: false, min: 0, max: 1, position: 'right' } } : {}),
         },
       },
@@ -558,6 +600,7 @@ async function initScadaScreen() {
   }
   showScadaTab('overview');
   startScadaStream();
+  startScadaAlarmPoll();   // keeps the Alarms tab badge current
 }
 
 // ── SSE stream ────────────────────────────────────────────────────────────────
@@ -579,6 +622,7 @@ function stopScadaStream() {
   if (_scadaChart) { _scadaChart.destroy(); _scadaChart = null; _scadaChartKey = null; }
   _scadaDetailTag = null;
   stopScadaPower();
+  stopScadaAlarmPoll();
 }
 
 function applyScadaCurrent(data) {
@@ -587,6 +631,7 @@ function applyScadaCurrent(data) {
   setScadaStatus(true);
   if (_scadaView === 'overview') patchScadaOverview();
   else if (_scadaView.startsWith('plant:')) patchScadaPlantDetail();
+  else if (_scadaView === 'alarms') patchScadaAlarms();
   // trends / runtime: historical data — leave charts alone
 }
 
@@ -628,6 +673,13 @@ function parseSumTag(tag) {
   if (!tag.startsWith('~sum~')) return null;
   const parts = tag.slice(5).split('~'); // ['Label', 'unit', 'path1,path2']
   return { label: parts[0], unit: parts[1] || '', paths: (parts[2] || '').split(',').filter(Boolean) };
+}
+
+// Synthetic step tag "~step~CVC_PP7A~3": step 3 active (Skid.Seq == 3) at PP 7A.
+const scadaStepTag = (site, n) => `~step~${site.influxSite}~${n}`;
+function parseStepTag(tag) {
+  const m = /^~step~([A-Za-z0-9_]+)~([1-9])$/.exec(tag);
+  return m ? { site: m[1], n: Number(m[2]), seqPath: `${m[1]}.Skid.Seq` } : null;
 }
 
 // Skid-level status helpers (A plants expose these tags).
@@ -706,6 +758,11 @@ function scadaSiteByInflux(influx) { return _scadaConfig.sites.find(s => s.influ
 
 // Human-readable label for any tag path (including synthetic ~sum~ tags).
 function scadaTagLabel(path) {
+  if (path.startsWith('~step~')) {
+    const st = parseStepTag(path);
+    const site = st ? scadaSiteByInflux(st.site) : null;
+    return st ? `${site ? shortSiteName(site) : st.site} · Step ${st.n}` : path;
+  }
   if (path.startsWith('~sum~')) {
     const parsed = parseSumTag(path);
     if (!parsed) return path;
@@ -753,8 +810,10 @@ function scadaPlantGroups() {
 function scadaTabsHtml(active) {
   const tabs = [['overview','Overview'],['trends','Trends'],['runtime','Runtime']];
   if (_scadaConfig?.power) tabs.push(['power','Power']);
+  tabs.push(['alarms','Alarms']);
   return `<div class="scada-tabs">${tabs.map(([k,l]) =>
-    `<button class="scada-tab${active===k?' active':''}" data-scada-tab="${k}">${l}</button>`
+    `<button class="scada-tab${active===k?' active':''}" data-scada-tab="${k}">${l}${k === 'alarms' && scadaAlarmUnacked()
+      ? `<span class="scada-tab-badge">${scadaAlarmUnacked() > 99 ? '99+' : scadaAlarmUnacked()}</span>` : ''}</button>`
   ).join('')}</div>`;
 }
 
@@ -772,6 +831,7 @@ function showScadaTab(tab) {
   if (tab === 'trends') renderScadaTrends();
   else if (tab === 'runtime') renderScadaRuntime();
   else if (tab === 'power') renderScadaPower();
+  else if (tab === 'alarms') renderScadaAlarms();
   else renderScadaOverview();
 }
 
@@ -1199,7 +1259,7 @@ function renderScadaPlantDetail(g) {
 
 // Steps section on the plant page: one tile per step with its flow (Skid.Flw2–6),
 // the active step (Skid.Seq) highlighted, and how long each step was active over
-// the section's range. Tapping a tile charts that step's flow like a sensor tile.
+// the section's range. Tapping a tile charts when that step was active.
 function stepsSectionHtml(g) {
   const site = g.a;
   if (!scadaHasSteps(site)) return '';
@@ -1207,7 +1267,7 @@ function stepsSectionHtml(g) {
   const tiles = SCADA_STEPS.map(n => {
     const path = scadaStepFlowPath(site, n);
     return `<div class="scada-sensor-tile scada-step-tile${now === n ? ' active' : ''}" data-step="${n}"
-        data-step-site="${escHtml(site.influxSite)}" data-scada-tag="${escHtml(path)}" data-selectable>
+        data-step-site="${escHtml(site.influxSite)}" data-scada-tag="${escHtml(scadaStepTag(site, n))}" data-selectable>
       <div class="scada-sensor-label">Step ${n}</div>
       <div class="scada-sensor-value" data-step-flow="${escHtml(path)}">${fmtStepFlow(scadaVal(path))}</div>
       <div class="scada-sensor-unit">cfs</div>
@@ -1287,7 +1347,9 @@ function selectScadaDetailTag(tile) {
 
   // Update section header to show what's charted
   const isSensor = tile.classList.contains('scada-sensor-tile');
-  const label = isSensor
+  const label = path.startsWith('~step~')
+    ? `${tile.querySelector('.scada-sensor-label')?.textContent || 'Step'} — when active (shaded)`
+    : isSensor
     ? (tile.querySelector('.scada-sensor-label')?.textContent || 'Sensor')
     : ('Pump ' + (tile.querySelector('.scada-pump-label')?.textContent?.replace('Pump ', '') || '?') + ' RPM');
   const hdr = el('scada-chart-hdr');
@@ -1399,7 +1461,7 @@ function renderScadaTrends() {
     <div class="scada-plant-pills" id="scada-trend-pills">
       ${groups.map(g => `<button class="scada-plant-pill${g.key===_scadaTrendPlant?' active':''}" data-plant="${g.key}">PP ${g.num}</button>`).join('')}
     </div>
-    <div class="scada-trend-chips" id="scada-trend-chips"></div>
+    <div class="scada-trend-groups" id="scada-trend-chips"></div>
     <div class="scada-chart-controls">
       <div class="seg-group" id="scada-trend-range">${scadaRangeBtnsHtml(_scadaTrendRange)}</div>
     </div>
@@ -1431,7 +1493,7 @@ function renderScadaTrends() {
   el('scada-trend-clear').addEventListener('click', () => {
     _scadaTrendTags.clear();
     localStorage.setItem('scadaTrendTags', '[]');
-    el('scada-trend-chips').querySelectorAll('.scada-trend-chip').forEach(c => c.classList.remove('selected'));
+    buildScadaTrendChips();   // clears the highlights and the group counts
     if (_scadaChart) { _scadaChart.destroy(); _scadaChart = null; }
     const empty = el('scada-trend-empty');
     if (empty) empty.classList.remove('hidden');
@@ -1452,7 +1514,14 @@ function renderScadaTrends() {
   refreshScadaTrendChart();
 }
 
-// Chips for all tags (sensors + pump run + computed sums) in the selected plant (A + B).
+// Chips for the selected plant (A + B), in collapsible groups so the screen
+// isn't a wall of buttons: Sensors (incl. computed sums), Steps (A plants: when
+// each flow step was active) and Pumps (run state). Open/closed is remembered.
+let _scadaTrendOpen = (() => {
+  try { const v = JSON.parse(localStorage.getItem('scadaTrendOpen')); return new Set(Array.isArray(v) ? v : ['sensors']); }
+  catch { return new Set(['sensors']); }
+})();
+
 function buildScadaTrendChips() {
   const wrap = el('scada-trend-chips');
   if (!wrap) return;
@@ -1460,26 +1529,39 @@ function buildScadaTrendChips() {
   if (!g) { wrap.innerHTML = ''; return; }
 
   const sites = g.b ? [g.a, g.b] : [g.a];
-  const paths = sites.flatMap(site => {
-    const sensors = site.sensors || _scadaConfig.defaultSensors || [];
-    return [
-      ...sensors.map(s => scadaSensorPath(site, s)),
-      ...site.pumps.map(p => scadaPumpPath(site, p, 'MTR.Cntrl.Run')),
-    ];
-  });
-
-  // Add synthetic computed-sum chips (e.g. DWR Total)
+  const sensorTags = sites.flatMap(site =>
+    (site.sensors || _scadaConfig.defaultSensors || []).map(s => scadaSensorPath(site, s)));
+  // Synthetic computed-sum chips (e.g. DWR Total)
   const computedTags = sites.flatMap(site =>
     (site.computedSensors || []).map(c => {
       const cpaths = c.sum.map(s => scadaSensorPath(site, s));
       return `~sum~${c.label}~${c.unit||''}~${cpaths.join(',')}`;
-    })
-  );
+    }));
+  const stepTags = sites.filter(scadaHasSteps).flatMap(site => SCADA_STEPS.map(n => scadaStepTag(site, n)));
+  const pumpTags = sites.flatMap(site => site.pumps.map(p => scadaPumpPath(site, p, 'MTR.Cntrl.Run')));
 
-  const allTags = [...paths, ...computedTags];
-  wrap.innerHTML = allTags.map(tag =>
-    `<button class="scada-trend-chip${_scadaTrendTags.has(tag)?' selected':''}" data-trend-tag="${escHtml(tag)}">
-      ${escHtml(scadaTagLabel(tag))}</button>`).join('');
+  const groups = [
+    { key: 'sensors', label: 'Sensors', tags: [...sensorTags, ...computedTags] },
+    { key: 'steps',   label: 'Steps',   tags: stepTags },
+    { key: 'pumps',   label: 'Pumps',   tags: pumpTags },
+  ].filter(x => x.tags.length);
+
+  const countText = tags => {
+    const n = tags.filter(t => _scadaTrendTags.has(t)).length;
+    return n ? `${n} selected` : '';
+  };
+  wrap.innerHTML = groups.map(grp => `
+    <details class="scada-trend-group" data-group="${grp.key}"${_scadaTrendOpen.has(grp.key) ? ' open' : ''}>
+      <summary><span>${grp.label}</span><span class="scada-trend-count">${countText(grp.tags)}</span></summary>
+      <div class="scada-trend-chips">${grp.tags.map(tag =>
+        `<button class="scada-trend-chip${_scadaTrendTags.has(tag)?' selected':''}" data-trend-tag="${escHtml(tag)}">
+          ${escHtml(scadaTagLabel(tag))}</button>`).join('')}</div>
+    </details>`).join('');
+
+  wrap.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => {
+    if (d.open) _scadaTrendOpen.add(d.dataset.group); else _scadaTrendOpen.delete(d.dataset.group);
+    localStorage.setItem('scadaTrendOpen', JSON.stringify([..._scadaTrendOpen]));
+  }));
 
   wrap.querySelectorAll('[data-trend-tag]').forEach(chip =>
     chip.addEventListener('click', () => {
@@ -1493,6 +1575,9 @@ function buildScadaTrendChips() {
       }
       localStorage.setItem('scadaTrendTags', JSON.stringify([..._scadaTrendTags]));
       chip.classList.toggle('selected', _scadaTrendTags.has(path));
+      const det = chip.closest('details');
+      const grp = groups.find(x => x.key === det.dataset.group);
+      det.querySelector('.scada-trend-count').textContent = countText(grp.tags);
       refreshScadaTrendChart();
     }));
 }
@@ -2141,4 +2226,294 @@ async function drawPowerBarChart(canvas, group, meterId) {
     },
   });
   _scadaPowerCharts.push(chart);
+}
+
+// ── Alarms tab ────────────────────────────────────────────────────────────────
+// Set points per plant (A / B side FB, TR, AB levels, building temps and A-side
+// air PSI) next to the live value, the alarms that are open or not yet
+// acknowledged, and the recent log. The server does the alarming and Pushover
+// (see "SCADA Alarms" in server.js); this tab only edits set points (anyone)
+// and acknowledges (anyone; who is saved). 0 or blank = that alarm is off.
+let _scadaAlarmData  = null;
+let _scadaAlarmTimer = null;
+let _scadaAlarmPlantsDrawn = false;
+const SCADA_ALARM_POLL_MS = 10000;
+
+function startScadaAlarmPoll() {
+  stopScadaAlarmPoll();
+  loadScadaAlarms();
+  _scadaAlarmTimer = setInterval(loadScadaAlarms, SCADA_ALARM_POLL_MS);
+}
+function stopScadaAlarmPoll() { clearInterval(_scadaAlarmTimer); _scadaAlarmTimer = null; }
+
+async function loadScadaAlarms() {
+  try {
+    _scadaAlarmData = await api('GET', '/api/scada/alarms');
+  } catch {
+    if (_scadaView === 'alarms' && !_scadaAlarmData) {
+      const b = el('scada-al-body');
+      if (b) b.innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+    }
+    return;
+  }
+  updateScadaAlarmBadge();
+  if (_scadaView !== 'alarms') return;
+  if (!_scadaAlarmPlantsDrawn) drawScadaAlarmPlants();
+  patchScadaAlarmLists();
+  patchScadaAlarms();
+}
+
+const scadaAlarmUnacked = () => (_scadaAlarmData?.active || []).filter(a => !a.acknowledged_at).length;
+function updateScadaAlarmBadge() {
+  const n = scadaAlarmUnacked();
+  document.querySelectorAll('[data-scada-tab="alarms"]').forEach(b => {
+    let badge = b.querySelector('.scada-tab-badge');
+    if (!n) { badge?.remove(); return; }
+    if (!badge) { badge = document.createElement('span'); badge.className = 'scada-tab-badge'; b.appendChild(badge); }
+    badge.textContent = n > 99 ? '99+' : String(n);
+  });
+}
+
+function renderScadaAlarms() {
+  _scadaView = 'alarms';
+  _scadaAlarmPlantsDrawn = false;
+  el('scada-body').innerHTML = scadaTabsHtml('alarms') + `
+    <div id="scada-al-body">
+      <div id="scada-al-status"></div>
+      <div class="scada-section-hdr scada-al-hdr">Active alarms
+        <button type="button" class="btn btn-save btn-sm hidden" id="scada-al-ackall">Acknowledge All</button></div>
+      <div id="scada-al-active"><div class="placeholder-msg">Loading…</div></div>
+      <div class="scada-section-hdr">Set points</div>
+      <p class="scada-al-note">An alarm is sent when a reading stays at or above its high set point (or at or below
+        its low one) for 1 minute. 0 or blank turns that alarm off. Motor control fail and skid fail alarm as soon as they turn on.
+        <span id="scada-al-commnote"></span></p>
+      <div id="scada-al-door" class="scada-al-door"></div>
+      <div id="scada-al-plants"><div class="placeholder-msg">Loading…</div></div>
+      <div class="scada-section-hdr">Recent alarms</div>
+      <div id="scada-al-recent"><div class="placeholder-msg">Loading…</div></div>
+    </div>`;
+  wireScadaTabs();
+  updateScadaAlarmBadge();
+  el('scada-al-ackall').addEventListener('click', () => scadaAckAlarm('all'));
+  el('scada-al-body').addEventListener('click', e => {
+    const b = e.target.closest('[data-al-ack]');
+    if (b) scadaAckAlarm(b.dataset.alAck, b);
+  });
+  if (_scadaAlarmData) { drawScadaAlarmPlants(); patchScadaAlarmLists(); patchScadaAlarms(); }
+  loadScadaAlarms();
+}
+
+const scadaAlarmFmtNum = (v, unit) => (v == null || !isFinite(v) ? '—' : unit === '°F' ? String(Math.round(v)) : Number(v).toFixed(2));
+const scadaAlarmSpVal = v => (Number(v) ? String(Number(v)) : '');
+function scadaAlarmTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts), today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleString('en-US', today ? { hour: 'numeric', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+// One collapsible section per plant; drawn once per visit so typing isn't
+// overwritten by the 10 s refresh (only the live values and lists update).
+function drawScadaAlarmPlants() {
+  const box = el('scada-al-plants');
+  if (!box || !_scadaAlarmData) return;
+  _scadaAlarmPlantsDrawn = true;
+  drawScadaDoorCard();
+  const open = new Set([...box.querySelectorAll('.list-section:not(.collapsed)')].map(s => s.dataset.plant));
+  box.innerHTML = '';
+  for (const plant of _scadaAlarmData.plants) {
+    const rows = plant.sides.flatMap(s => s.points.map(p => `
+      <tr data-al-site="${escHtml(s.site_id)}" data-al-point="${escHtml(p.point)}">
+        <td class="scada-al-pt">${s.side} ${escHtml(p.label.replace(' Level', ''))} <span class="scada-al-unit">${escHtml(p.unit)}</span></td>
+        <td class="scada-al-live" data-al-live>—</td>
+        <td><input type="number" step="any" inputmode="decimal" class="ctrl-input ctrl-input-sm scada-al-in" data-al-hi
+              value="${scadaAlarmSpVal(p.high_sp)}" placeholder="off" aria-label="${s.side} ${escHtml(p.label)} high set point"></td>
+        <td>${p.low ? `<input type="number" step="any" inputmode="decimal" class="ctrl-input ctrl-input-sm scada-al-in" data-al-lo
+              value="${scadaAlarmSpVal(p.low_sp)}" placeholder="off" aria-label="${s.side} ${escHtml(p.label)} low set point">`
+              : '<span class="scada-al-na">—</span>'}</td>
+      </tr>`).concat(`
+      <tr data-al-door="${escHtml(s.site_id)}">
+        <td class="scada-al-pt">${s.side} Door</td>
+        <td class="scada-al-live" data-al-door-live>—</td>
+        <td colspan="2" class="scada-al-na scada-al-door-note">Armed hours above</td>
+      </tr>`)).join('');
+    const last = plant.sides.flatMap(s => s.points).filter(p => p.updated_at)
+      .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))[0];
+    const section = document.createElement('div');
+    section.className = 'list-section' + (open.has(String(plant.num)) ? '' : ' collapsed');
+    section.dataset.plant = String(plant.num);
+    section.innerHTML = `
+      <div class="list-section-header"><span>${escHtml(plant.name)} <span class="scada-al-sec-count" data-al-count></span></span><span class="section-chevron">&#9660;</span></div>
+      <div class="list-section-items">
+        <div class="scada-al-tablewrap"><table class="scada-al-table">
+          <thead><tr><th>Point</th><th>Live</th><th>High</th><th>Low</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>
+        <div class="scada-al-foot">
+          <span class="scada-al-updated">${last ? `Last changed by ${escHtml(last.updated_by || '?')} · ${escHtml(scadaAlarmTime(last.updated_at))}` : ''}</span>
+          <div class="error-msg hidden" data-al-err></div>
+          <button type="button" class="btn btn-save" data-al-save>Save ${escHtml(plant.name)}</button>
+        </div>
+      </div>`;
+    section.querySelector('.list-section-header').addEventListener('click', () => section.classList.toggle('collapsed'));
+    section.querySelector('[data-al-save]').addEventListener('click', e => saveScadaAlarmPlant(section, e.currentTarget));
+    box.appendChild(section);
+  }
+  if (!_scadaAlarmData.plants.length) box.innerHTML = '<div class="placeholder-msg">No pumping plants found.</div>';
+}
+
+// Live values from the SSE stream (same feed as the Overview); red when past an
+// enabled set point.
+function patchScadaAlarms() {
+  if (_scadaView !== 'alarms' || !_scadaAlarmData) return;
+  for (const plant of _scadaAlarmData.plants) for (const s of plant.sides) {
+    const site = _scadaConfig.sites.find(x => x.id === s.site_id);
+    for (const p of s.points) {
+      const tr = el('scada-al-plants')?.querySelector(`tr[data-al-site="${s.site_id}"][data-al-point="${p.point}"]`);
+      const cell = tr?.querySelector('[data-al-live]');
+      if (!cell || !site) continue;
+      const v = scadaVal(scadaSensorPath(site, p.point));
+      cell.textContent = scadaAlarmFmtNum(v, p.unit);
+      const hi = Number(p.high_sp) || 0, lo = p.low ? Number(p.low_sp) || 0 : 0;
+      cell.classList.toggle('scada-al-over', v != null && ((hi && v >= hi) || (lo && v <= lo)));
+    }
+  }
+}
+
+// Door intrusion armed hours — one range for every plant, every day.
+// Validation: both times or neither (checked on the server too).
+const scadaTime12 = hm => { if (!hm) return ''; const [h, m] = hm.split(':').map(Number); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+function drawScadaDoorCard() {
+  const box = el('scada-al-door');
+  if (!box || !_scadaAlarmData) return;
+  const d = _scadaAlarmData.door || {};
+  box.innerHTML = `
+    <div class="scada-al-door-head">Door intrusion — armed hours</div>
+    <p class="scada-al-note">During these hours (every day, all plants) a door opening, or a door still open when they start,
+      alarms right away and keeps paging until acknowledged. Leave both blank to turn door alarms off; the same start and end = armed all day.</p>
+    <div class="scada-al-door-row">
+      <label>From <input type="time" class="ctrl-input ctrl-input-sm" id="scada-al-door-start" value="${escHtml(d.start || '')}"></label>
+      <label>to <input type="time" class="ctrl-input ctrl-input-sm" id="scada-al-door-end" value="${escHtml(d.end || '')}"></label>
+    </div>
+    <div class="scada-al-door-status" id="scada-al-door-status"></div>
+    <div class="error-msg hidden" id="scada-al-door-err"></div>
+    <button type="button" class="btn btn-save" id="scada-al-door-save">Save Armed Hours</button>`;
+  el('scada-al-door-save').addEventListener('click', e => saveScadaDoorSchedule(e.currentTarget));
+  patchScadaDoorStatus();
+}
+function patchScadaDoorStatus() {
+  const st = el('scada-al-door-status'), d = _scadaAlarmData?.door;
+  if (!st || !d) return;
+  const range = d.start && d.end ? (d.start === d.end ? 'all day' : `${scadaTime12(d.start)} – ${scadaTime12(d.end)}`) : '';
+  st.innerHTML = [
+    !range ? '<strong>Door alarms are off.</strong>'
+      : d.armed ? `<strong class="scada-al-txt-active">Armed now</strong> (${escHtml(range)})` : `Not armed now — arms at ${escHtml(scadaTime12(d.start))}`,
+    d.updated_by ? `Last changed by ${escHtml(d.updated_by)} · ${escHtml(scadaAlarmTime(d.updated_at))}` : '',
+  ].filter(Boolean).join(' · ');
+}
+async function saveScadaDoorSchedule(btn) {
+  const errEl = el('scada-al-door-err');
+  errEl.classList.add('hidden');
+  const start = el('scada-al-door-start').value, end = el('scada-al-door-end').value;
+  if (!!start !== !!end) { errEl.textContent = 'Enter both a start and an end time, or leave both blank to turn door alarms off.'; errEl.classList.remove('hidden'); return; }
+  const done = beginSave(btn);
+  try {
+    const r = await api('PUT', '/api/scada/alarms/door-schedule', { start, end });
+    _scadaAlarmData.door = r;
+    patchScadaDoorStatus();
+    showToast(start ? 'Armed hours saved' : 'Door alarms turned off', 'success');
+  } catch (err) {
+    errEl.textContent = err.message; errEl.classList.remove('hidden');
+  } finally { done(); }
+}
+
+function scadaAlarmItemHtml(a, withAck) {
+  const active = !a.cleared_at;
+  const sent = [...new Set((a.notifications || []).flatMap(n => n.sent || []))];
+  const err = (a.notifications || []).map(n => n.error).filter(Boolean).pop();
+  const meta = [
+    scadaAlarmTime(a.triggered_at),
+    active ? '<strong class="scada-al-txt-active">Active</strong>' : `Cleared ${escHtml(scadaAlarmTime(a.cleared_at))}`,
+    a.acknowledged_at ? `Acknowledged by ${escHtml(a.acknowledged_by || '?')} · ${escHtml(scadaAlarmTime(a.acknowledged_at))}` : '',
+    !a.notify ? 'Notifications were off' : sent.length ? `Sent to ${escHtml(sent.join(', '))}` : '',
+    err ? `<span class="scada-al-txt-err">Pushover: ${escHtml(err)}</span>` : '',
+  ].filter(Boolean).join(' · ');
+  const dot = active ? 'scada-dot-alarm' : a.acknowledged_at ? 'scada-dot-ok' : 'scada-dot-idle';
+  return `<div class="scada-al-item${active ? ' active' : ''}">
+    <span class="scada-dot ${dot}"></span>
+    <div class="scada-al-main">
+      <div class="scada-al-title">${escHtml(a.plant || '')} · ${escHtml(a.label || a.alarm_type)}</div>
+      ${a.message ? `<div class="scada-al-msg">${escHtml(a.message)}</div>` : ''}
+      <div class="scada-al-meta">${meta}</div>
+    </div>
+    ${withAck && !a.acknowledged_at ? `<button type="button" class="btn btn-save btn-sm" data-al-ack="${a.history_id}">Acknowledge</button>` : ''}
+  </div>`;
+}
+
+function patchScadaAlarmLists() {
+  const d = _scadaAlarmData;
+  if (!d || !el('scada-al-active')) return;
+  const notes = [];
+  if (!d.influx) notes.push('The SCADA data source isn’t connected, so nothing is being checked.');
+  if (!d.enabled) notes.push('Alarm notifications are off, so alarms show here but no Pushover messages are sent (Settings → SCADA Alarms).');
+  else if (!d.ready) notes.push('Alarm notifications are on, but the Pushover token or call order isn’t set up (Settings → SCADA Alarms).');
+  el('scada-al-status').innerHTML = notes.map(n => `<div class="scada-al-banner">${escHtml(n)}</div>`).join('');
+  el('scada-al-commnote').textContent = d.comm_enabled
+    ? `A plant that sends no data for ${d.comm_min} minutes sends a Lost Communication alarm.`
+    : 'Lost communication alarms are off.';
+  el('scada-al-active').innerHTML = d.active.length
+    ? d.active.map(a => scadaAlarmItemHtml(a, true)).join('') : '<div class="placeholder-msg">No active alarms found.</div>';
+  el('scada-al-ackall').classList.toggle('hidden', scadaAlarmUnacked() < 2);
+  el('scada-al-recent').innerHTML = d.recent.length
+    ? d.recent.map(a => scadaAlarmItemHtml(a, false)).join('') : '<div class="placeholder-msg">No alarms found.</div>';
+  patchScadaDoorStatus();
+  for (const plant of d.plants) for (const s of plant.sides) {
+    const cell = el('scada-al-plants').querySelector(`tr[data-al-door="${s.site_id}"] [data-al-door-live]`);
+    if (!cell) continue;
+    cell.textContent = s.door == null ? '—' : s.door ? 'Open' : 'Closed';
+    cell.classList.toggle('scada-al-over', s.door === true);
+  }
+  // Per-plant count of open alarms in the section header
+  for (const sec of el('scada-al-plants').querySelectorAll('.list-section')) {
+    const plant = d.plants.find(p => String(p.num) === sec.dataset.plant);
+    const ids = new Set((plant?.sides || []).map(s => s.site_id));
+    const n = d.active.filter(a => ids.has(a.site_id) && !a.cleared_at).length;
+    const c = sec.querySelector('[data-al-count]');
+    if (c) c.textContent = n ? `· ${n} active` : '';
+  }
+}
+
+// Validation: numbers only; where both are set, low must be below high
+// (checked on the server too). 0 / blank = off.
+async function saveScadaAlarmPlant(section, btn) {
+  const errEl = section.querySelector('[data-al-err]');
+  errEl.classList.add('hidden');
+  const setpoints = [];
+  for (const tr of section.querySelectorAll('tr[data-al-site]')) {   // door rows have no set points
+    const hiIn = tr.querySelector('[data-al-hi]'), loIn = tr.querySelector('[data-al-lo]');
+    const hi = hiIn.value.trim() === '' ? 0 : Number(hiIn.value), lo = !loIn || loIn.value.trim() === '' ? 0 : Number(loIn.value);
+    const name = tr.querySelector('.scada-al-pt').textContent.trim();
+    if (!isFinite(hi) || !isFinite(lo)) { errEl.textContent = `${name}: enter a number`; errEl.classList.remove('hidden'); return; }
+    if (hi && lo && lo >= hi) { errEl.textContent = `${name}: the low set point must be below the high one`; errEl.classList.remove('hidden'); return; }
+    setpoints.push({ site_id: tr.dataset.alSite, point: tr.dataset.alPoint, high_sp: hi, low_sp: lo });
+  }
+  const done = beginSave(btn);
+  try {
+    await api('PUT', '/api/scada/alarms/setpoints', { setpoints });
+    showToast('Set points saved', 'success');
+    await loadScadaAlarms();
+    _scadaAlarmPlantsDrawn = false;
+    drawScadaAlarmPlants(); patchScadaAlarmLists(); patchScadaAlarms();
+  } catch (err) {
+    errEl.textContent = err.message; errEl.classList.remove('hidden');
+  } finally { done(); }
+}
+
+async function scadaAckAlarm(id, btn) {
+  const done = beginSave(btn || el('scada-al-ackall'), 'Acknowledging…');
+  try {
+    const r = await api('POST', `/api/scada/alarms/${id}/ack`);
+    if (r.already) showToast(`Already acknowledged by ${r.acknowledged_by || 'someone'}`, 'info');
+    await loadScadaAlarms();
+  } catch (err) {
+    showToast(err.message || 'Failed to acknowledge', 'error');
+  } finally { done(); }
 }

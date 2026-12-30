@@ -66,10 +66,91 @@ and well runs (DWR, KCWA piezometers, and the Kern Fan purge program with its
 EC/pH meter calibration logs). Each item expands to a form, saves individually,
 and shows status at a glance plus history and notes.
 
+**Pumping plant save check** — before a plant section saves, the server checks
+each reading against that meter's history
+(`POST /api/readings/pumping-plant/check`, read-only):
+
+- It went backwards from the reading before it. When the entry is for an
+  earlier time, it is also checked against the reading after it.
+- An hour meter (pumps, air compressors) gained more hours than have passed
+  since its last reading.
+- A kWh meter jumped more than 3× the most it has used in a day over its
+  recent readings (`PP_CHECK_KWH_FACTOR`; needs 4+ reading periods, and at
+  least 100 kWh). It compares against the most, not the usual, so a plant
+  starting up after sitting idle isn't flagged; a slipped digit is.
+
+If anything is flagged, a popup lists it with **Edit Readings** and **Save
+Anyway**:
+
+- **Edit Readings** saves nothing. It highlights each flagged row with the
+  message under it and puts the cursor on the first one. The flag clears as
+  soon as that reading is changed; then press Save again.
+- If nothing is flagged, the section saves exactly as before.
+- Offline, or if the check doesn't answer within 8 s, the screen falls back
+  to comparing with the Prev column (went backwards only).
+
 **Maintenance** — vehicle, equipment and building maintenance records, well /
 building / equipment / canal / dirt-work issue tracking, PM records and
 checklists, and equipment swaps. Records carry status (open → in progress →
 resolved), cost, PO number, and photo/invoice attachments.
+
+**Wells PM** (Maintenance Log → PM Records → Wells) is Procedure A-45 Well Site
+Electrical Maintenance as a checklist, one row per operational well (the same
+list and areas as Well Readings):
+- Dot + badge: green with the date of the last PM if it was within 182 days
+  (semi-annual), yellow otherwise ("No PM" if never done).
+- Opening a well fills Date, Time and Operator (your initials). The header
+  shows Equipment No (common name), Location (state well number), Task, WO
+  Type and Assigned To. Closing Meter is optional and shows the well's last
+  hour reading as a guide.
+- WO Notes shows the last five notes from earlier PMs on that well; new notes
+  go in the box at the bottom.
+- Each "Initial" on the paper form is a checkbox. Labor and Parts are left out.
+  The torque and 40 °C correction tables open under steps 11 and 15.
+- Step 15 has megger boxes (MΩ): six buss/phase readings (minimum 100 MΩ as
+  read) and motor & feeder A/B/C-to-ground with a temperature (minimum 5 MΩ
+  after the correction multiplier, interpolated from the table). Each box shows
+  the well's previous reading and its date; low readings are flagged in red.
+- Saving needs at least one step checked or a note (checked on the server too).
+  Works offline (queued). History lists the well's PMs; View shows the full
+  checklist read-only.
+- Stored in `pm_records` (`pm_type = 'wells'`, plus `well_id` and
+  `closing_meter`); `checklist` is `{ operator, items, megger }`. Endpoints:
+  `GET /api/pm-records/wells`, `GET /api/pm-records/wells/:wellId`,
+  `POST /api/pm-records/wells`.
+
+**Dirt Work** (Maintenance Log → Dirt Work) logs washouts and grading / berm
+work on the canal. It opens on a Map / List chooser.
+- **Map** — same layout as Pesticides → Map. It centres on your location.
+  The range buttons at the top (7d / 30d / 6 mo / Year / All / Custom) only
+  filter *repaired* entries; anything still open always shows. Open entries are
+  red, repaired ones green; Urgent points are drawn larger.
+  - **Point** — tap the spot (or My Spot to use GPS). **Outline** — tap the
+    corners, then tap the first corner or Add Details. Undo Point / Redo /
+    Cancel while drawing.
+  - **Add Details** — date and time (default now), Reported By (your name),
+    Severity (Low / Medium / High / Urgent), Work Type (Washout, Grading/Berm
+    Work, Other), Pool 1–8 (required), description, and photos from the
+    camera or the photo library. Save or Discard.
+  - **History** — the entries in the range with their descriptions; tap one to
+    zoom to it.
+- **List** — every entry grouped by pool, open first. Filter Open / Repaired /
+  All. Expand an entry for its details and photos, a Map button (popup showing
+  just that entry), Assigned To, and **Mark Repaired** with an optional repair
+  note and an optional after photo. Repairs record who and when; whoever marked
+  it (or a supervisor) can Reopen it. The creator or a supervisor can edit the
+  pool / type / severity / description or delete it.
+- **Offline** — new entries, repairs and their photos are kept on the phone
+  (IndexedDB `watermark-dirt`) and upload when the connection returns; the
+  chip by the range buttons shows how many are waiting. Each new entry carries
+  a `client_id` so a retried upload never makes a duplicate.
+- Stored in `dirt_work_issues` (new columns `client_id`, `severity`,
+  `reported_time`, `reported_by`, `geometry` (GeoJSON Point/Polygon),
+  `resolved_by`); photos in `maintenance_attachments` (`file_type` `photo` or
+  `after_photo`). Older fields — In Progress, Action Taken, PO, Cost, Location
+  Notes — are no longer shown but kept. Endpoints: `GET/POST /api/dirt-work`,
+  `PATCH/DELETE /api/dirt-work/:id`, `POST /api/dirt-work/:id/repair`,
+  `POST /api/dirt-work/:id/reopen`.
 
 **SCADA dashboard** — live plant data from InfluxDB over SSE. Plant overview
 cards with pump counts, sensor levels and computed flow; per-plant detail with
@@ -77,17 +158,146 @@ sensor tiles, pump cards and trend charts; multi-tag trends; pump run-hour and
 reverse-flow totals; and power monitoring. Charts support drag-select statistics
 (high, low, difference, standard deviation).
 
+**SCADA Alarms** (SCADA Dashboard → Alarms tab; settings in Settings → Admin →
+SCADA Alarms) send Pushover messages when a plant needs attention:
+- **Set points** — one collapsible section per pumping plant (1–7) with the A
+  and B side Forebay, Trash Rack and Afterbay levels (high and low), building
+  temp (high only), A-side Air Pressure (high and low), and any named
+  Overview reading from `overviewRows` in `scada-config.json` (PP 7A's
+  Downstream Level as **CAWELO**, high and low), each next to its
+  live value (red when past an enabled set point). 0 or blank turns an alarm
+  off. Any user with SCADA access can change them; each change records who
+  (`scada_alarms`). Save is per plant.
+- **When an alarm fires** — the server checks the live values every 5 s. A
+  number alarm fires once the reading has stayed at or above its high set
+  point (or at or below its low one) for 1 minute; a reading that drops back
+  restarts the minute, and missing data (nothing for 5 min) neither raises nor
+  clears anything. Every pump's `MTR.Cntrl.Fail` and each side's `Skid.Fail`
+  alarm as soon as they turn true. An alarm stays open until its condition
+  clears; it won't fire again until then.
+- **Door Intrusion** — each side's `<site>.DoorIntrusion.State` (false/0 =
+  door open). One **armed hours** range for every plant, every day (Pacific),
+  set in the card above the plant sections by anyone with SCADA access (both
+  blank = off; a range can run past midnight; the same start and end = all
+  day). While armed, a door opening, or one still open when the armed hours
+  start, alarms at once. It latches: it stays active and keeps paging until
+  acknowledged, even if the door is shut again; it clears once acknowledged
+  and the door is closed (or the armed hours are over). Each plant section
+  shows each side's door as Open (red) / Closed. Stored in `app_settings`
+  `scada_door_schedule`; `PUT /api/scada/alarms/door-schedule`.
+- **Lost Communication** (on/off and minutes in Settings, default on at 15
+  min) — fires when a plant side (1A, 1B …) has sent no data on any of its
+  alarm tags for that long. If every plant goes quiet at once (InfluxDB or the
+  PLC pollers down, or the InfluxDB query failing), one "All plants" alarm is
+  sent instead of a dozen (single-side alarms already open stay open). When
+  that outage ends, sides still silent get a 2-minute grace period before
+  their own alarms, since the pollers come back a few seconds apart. A side
+  that is already silent when the server starts alarms that many minutes
+  after the restart. It clears as soon as data comes back.
+- **Acknowledging** happens in WaterMark only (anyone with SCADA access; who
+  and when is saved). Pushover's own acknowledge feature is not used. Messages
+  go out at Pushover priority 1 (high), which skips the person's Pushover quiet
+  hours.
+- **Call order** — step 1 gets the alarm at once; each next step is called
+  after its wait (minutes) if no one has acknowledged it, and everyone before
+  it gets the alarm again; after the last step it can repeat to everyone every
+  N minutes (0 = don't). Paging stops when the alarm is acknowledged or clears.
+- **Settings** (supervisor / admin): an on/off switch (off still logs alarms on
+  the tab, but sends nothing — alarms raised while off are never paged later),
+  the Pushover app token (or `PUSHOVER_APP_TOKEN` in `.env`, which takes
+  priority), an optional WaterMark address added to each message as a link,
+  the Pushover accounts (nickname, user or group key, optional device, with
+  Send Test), the call order (reorder with the arrows; each step after the
+  first has its own wait in minutes, which stays with its position), and the
+  lost communication switch and minutes.
+- The tab lists open / unacknowledged alarms (Acknowledge, Acknowledge All) and
+  the last 100 alarms with who was messaged, any Pushover error, and who
+  acknowledged. The Alarms tab shows a red count of unacknowledged alarms.
+- Stored in `scada_alarms` (set points) and `scada_history` (one row per alarm:
+  times, value, set point, acknowledgement, and a `notifications` log);
+  settings in `app_settings` `scada_alarm_settings` / `scada_pushover_token`.
+  Endpoints: `GET /api/scada/alarms`, `PUT /api/scada/alarms/setpoints`,
+  `POST /api/scada/alarms/:id/ack` (`all` for every one),
+  `GET/PUT /api/settings/scada-alarms`, `POST /api/settings/scada-alarms/test`.
+- Troubleshooting: the server (not the phone) has to reach
+  `https://api.pushover.net`. A failed Send Test names the cause (DNS, refused,
+  timed out, untrusted certificate). Outbound lookups prefer IPv4. To test from
+  the server: `docker exec watermark-beta node -e "fetch('https://api.pushover.net/1/messages.json',{method:'POST'}).then(r=>console.log('OK',r.status)).catch(e=>console.log('FAIL',e.cause||e))"`
+  — `OK 400` means it got through.
+
 Flow steps (A plants): each overview card shows **Current Step** from
 `<site>.Skid.Seq` (0 = no step). The plant page has a **Steps** section under
 Sensors with Step 1–5, each showing its flow (`Skid.Flw2`–`Skid.Flw6`), the
 active step highlighted, and how long each step was active over the section's
 range (starts as the Overview's range; `/api/scada/steps` samples Seq onto a
-grid, carrying the last value forward). Tapping a step charts its flow.
+grid, carrying the last value forward). Tapping a step charts when it was
+active (a shaded band from the `Skid.Seq` history), and the stats under any
+chart give on/off series as time on and % of the span.
+
+Trends groups the chips into collapsible **Sensors**, **Steps** and **Pumps**
+sections (open/closed is remembered; each shows how many are selected). Steps
+can be overlaid on sensors and pumps — up to 8 series at once.
 
 **Reports** — vehicle mileage and last service, KF completion, maintenance
 issues, PM grids, piezometers, canal readings (daily, and monthly per turnout
 like the CVC turnout sheets), pond levels, well readings and pumping plant meter
 usage.
+
+**Summary** (Reports → Summary, supervisor level) has a **Daily** and a
+**Monthly** tab. The Daily tab is one page per day: canal readings, staff gauges, well readings, water order vs what was read,
+and pump hours per plant, with anything out of the ordinary listed at the top.
+
+A **Hide flags** switch next to the Daily / Monthly tabs hides the flag
+warnings on both tabs: the "to check" list, the ⚠ lines and highlights, the
+"Flagged on more than one day" chips and the limits note. Every reading still
+shows. CSV, Excel and PDF exports follow the switch: CSV and Excel also drop
+the Check columns, and Monthly Excel drops the Flags sheet (the Excel endpoints
+take `hide_flags=1`). The switch is remembered on that device
+(`localStorage` `wm.ds.hideFlags`).
+
+- The server saves the day's report at **3:30 PM** (adjustable) and a
+  **final** copy just after midnight (`daily_summaries`; a one-minute timer in
+  `server.js`). Until midnight the report shows the latest readings with
+  anything added or changed after 3:30 marked, and readings deleted after 3:30
+  listed.
+- A final day notes if readings on it were edited in the database since. A
+  supervisor can then tap **Refresh Numbers** to rebuild it from the database
+  as it is now; each refresh is logged in the report (and its exports) as
+  "Numbers changed — report refreshed {date} by {name} ({n} rows changed)"
+  (`daily_summaries.refreshes`).
+- Totalizer check (canal turnouts and wells): AF since the previous reading vs
+  what the CFS implies (average of the two readings' CFS × hours ÷ 12.1).
+  Flagged if it went backwards, or is off by more than 25% and 1 AF. No
+  estimate when the previous reading is more than 7 days back.
+- Staff gauges: flagged above their max gauge, or more than 1 ft from the
+  previous reading.
+- Water order vs read: each order line is linked to the canal structure(s)
+  that carry it (**Link Turnouts** in the report; stored in `app_settings`
+  `water_order_structure_links`). Only lines on that day's order are listed
+  (a CFS entered; 0 counts, so a line ordered off but still flowing shows up).
+  The latest CFS read that day at the linked structures is compared with the
+  ordered CFS; flagged beyond max(5 cfs, 10%).
+- Pumping plants: pump hours that day and the Pumping Plant report's meter
+  checks (backwards, over 24 h/day, unusually high).
+- The limits above and the save time are set in **Settings → Admin → Summary
+  Settings** (`app_settings` `summary_settings`; defaults are `DS_DEFAULTS` in
+  `server.js`). Each day's copy keeps the limits it was built with, so changing
+  a limit doesn't rewrite finished days until they're refreshed. Export: CSV /
+  Excel (one sheet per section) / PDF (one page).
+
+The **Monthly** tab covers a month (up to today for the current one):
+
+- Every flag of the month, grouped by day — from each day's final copy
+  (refreshed copies included), or built from the readings for days not
+  finished yet — plus the plants' pump meter checks for the month, and a list
+  of anything flagged on more than one day.
+- Monthly totals: AF per canal turnout / turn-in (midnight to midnight, same
+  math as Canal Monthly), AF per well (totalizer change, estimated between
+  readings at the ends) and pump hours per plant.
+- Staff gauge ranges: low, high and last level per pond / outlet, and how many
+  days it read above its max gauge.
+- Export: CSV / Excel (Flags, Canal AF, Wells AF, Pump Hours, Staff Gauges) /
+  PDF.
 
 **Pumping Plant report** (Reports → Pumping Plant) shows what each plant's
 meters used over a range — pump hours, air compressor hours, PG&E kWh and power
@@ -229,6 +439,13 @@ any label it could not place. If the PDF's date differs from the selected date,
 the date is switched to the PDF's. Lines absent from the sheet are cleared, and
 the Wells line is skipped since it is derived.
 
+**No Changes** (next to Import from PDF) fills the form for the selected date
+with the most recent saved order before it — normally the day before — for days
+the order doesn't change. CFS and comments carry over; time of change is
+cleared. If the copy is older than the day before, the banner says which date it
+came from. Like the import it never saves; check the values and press Save
+(`GET /api/water-orders/previous?date=`).
+
 Both the order view and the entry form group their lines under a **Pool** heading
 wherever the reach changes, mirroring the left margin of the order sheet, and the
 Wells line shows its per-pool split beneath the total.
@@ -245,6 +462,13 @@ their total without it.
 
 **HR** — time-off requests and a charge-code reference with a split calculator
 that breaks hours across codes to the nearest quarter hour.
+
+Time off requests open an email addressed to the people picked in **Settings →
+Admin → Time Off Settings** (any supervisor-level user can change the list;
+only active supervisors and admins with an email on their user account can be
+picked). Stored as user ids in `app_settings` key `time_off_recipients`; no
+addresses are kept in the code. With nobody picked, the email opens with the
+To line blank.
 
 The Breakdown tab leads with the **Field Staff Time Charging Guide** (updated
 Oct 21, 2026), shown as Charge Code | % of Time | Hours with the guide's rules
@@ -432,15 +656,43 @@ Two things to know:
   but you cannot pick it by name there. The **Monthly** tab's picker does offer
   a retired structure for any month in which it has readings.
 
+### Editing a canal reading (History → ✎)
+
+The canal History popup (Canal Readings screen and Ponds screen) has an edit
+button (✎) beside delete. It opens **Edit Reading** with the reading's fields
+filled in: date, time, flow, totalizer, gate, head, derived flow and notes.
+
+- **Who:** water planners, supervisors and admins can edit any reading at any
+  time. Other roles can edit only their own readings, within 24 hours of the
+  reading's date/time; after that the button disappears. The server checks the
+  same rule (`GET`/`PUT /api/canal-readings/:id`), so hiding the button isn't
+  the only control.
+- **Totalizer:** the operator's `totalizer_reading_af` is never changed. A new
+  number is saved in `adjusted_af` (which every report already uses in its
+  place). Entering the operator's original number removes the adjustment.
+- **Tracking:** `adjusted_by` (username), `adjusted_date` and `adjusted_time`
+  are shown read-only and set by the server from the session and its clock.
+  The **Adjustment Note** is prefilled with the previous reading (date, time,
+  who entered it, every value that was filled in) and needs a reason added
+  after "Reason:" before it will save. Each edit is appended to
+  `adjusted_note` with a timestamp and name, so the full trail is kept.
+  Saving with nothing changed is refused.
+- History marks an adjusted totalizer with **adj.** and shows "Edited {date}
+  by {name}" under the reading; tap it to read the trail.
+
 ### Canal report — Monthly tab
 
 Reports → Canal Readings has two tabs. **Daily** is the original date-range
 report. **Monthly** lays out one table per turnout / turn-in like the monthly
 CVC turnout sheets: pick a month and tick any number of turnouts (All / None
-buttons; the selection is remembered on that device).
+buttons; the selection is remembered on that device). **If Read** selects just
+the turnouts with a reading between the 1st and the last day of the selected
+month and clears the rest (`read_in_month` from
+`/api/reports/canal/monthly/structures`).
 
 One row per day, from the last day of the previous month (the starting point)
-to the end of the month — or to today for the current month. The report answers
+to the end of the month — or to today for the current month. A finished month
+also shows the 1st of the next month at the bottom, for reference. The report answers
 how much water went through each turnout **midnight to midnight**:
 
 | Column | Source |
@@ -470,12 +722,19 @@ how much water went through each turnout **midnight to midnight**:
 - **After the last reading:** held flat if the last flow entered was 0; otherwise
   the midnight shows — until the next reading comes in (and the month's total
   notes how many days are waiting).
-- **Totals** sum CFS / Day and AF / Day **without the starting row**.
+- **Totals** sum CFS / Day and AF / Day for the month's own days only, **without
+  the starting row or the next month's 1st**.
+- **0000 on the 1st – 2400 on the last day:** the line under Total shows the
+  meter at midnight starting the month (the starting row's midnight) and at
+  midnight ending the last day (each worked out from the readings either side),
+  and the AF between them. It normally equals the AF total; it differs only by
+  rounding, or when a day in the month is still waiting on a reading.
 - **Correcting:** supervisors, admins and water planners tap an Observed Reading
   to correct a mis-keyed meter reading. The correction is stored in
   `readings_canal.adjusted_af`, the operator's entry is kept (and shown in the
   Note on export), the midnights either side are recalculated, and "Use
-  Original" removes it. `PUT /api/canal-readings/:id/adjusted` enforces the role.
+  Original" removes it. A reason is required and the change is logged like a
+  History edit (below). `PUT /api/canal-readings/:id/adjusted` enforces the role.
 - **Export:** CSV (one section per turnout), Excel (one sheet per turnout) and
   PDF (one page per turnout).
 

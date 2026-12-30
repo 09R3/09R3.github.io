@@ -435,7 +435,8 @@ function mapsUrl(lat, lon, label) {
 /* ── Location Modal ──────────────────────────────────────────────────────── */
 let _locationModalUrl = '';
 let _locationMap = null;
-function openLocationModal(lat, lon, name) {
+// shape (optional): { geometry, color } — drawn too, e.g. a dirt work outline.
+function openLocationModal(lat, lon, name, shape = null) {
   _locationModalUrl = mapsUrl(lat, lon, name);
   el('location-modal-name').textContent = name;
   el('location-modal-coords').textContent = `${Number(lat).toFixed(6)}, ${Number(lon).toFixed(6)}`;
@@ -447,7 +448,14 @@ function openLocationModal(lat, lon, name) {
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 20
     }).addTo(_locationMap);
-    L.marker([lat, lon]).addTo(_locationMap);
+    let shapeBounds = null;
+    if (shape?.geometry && shape.geometry.type !== 'Point') {
+      const lyr = L.geoJSON(shape.geometry, { style: () => ({ color: shape.color || '#e53935', weight: 3, fillOpacity: .3 }) }).addTo(_locationMap);
+      shapeBounds = lyr.getBounds();
+      _locationMap.fitBounds(shapeBounds, { padding: [30, 30], maxZoom: 18 });
+    } else {
+      L.marker([lat, lon]).addTo(_locationMap);
+    }
     _locationMap.invalidateSize();
 
     if (navigator.geolocation) {
@@ -463,9 +471,9 @@ function openLocationModal(lat, lon, name) {
         L.marker([latitude, longitude], { icon: locationIcon })
           .addTo(_locationMap)
           .bindPopup('<strong>You are here</strong>');
-        _locationMap.fitBounds(
-          L.latLngBounds([[lat, lon], [latitude, longitude]]).pad(0.2)
-        );
+        const b = L.latLngBounds([[lat, lon], [latitude, longitude]]);
+        if (shapeBounds) b.extend(shapeBounds);
+        _locationMap.fitBounds(b.pad(0.2));
       }, () => { /* permission denied or unavailable — silent */ });
     }
   }, 50);
@@ -608,6 +616,9 @@ function showScreen(name) {
   };
   closeDrawer();
 
+  // Leaving Dirt Work: stop following the phone's location (battery)
+  if (prevScreen === 'dirt-work' && name !== 'dirt-work' && typeof dirtStopLocation === 'function') dirtStopLocation();
+
   // Stop the SCADA live stream when navigating away from its screen
   if (prevScreen === 'scada' && name !== 'scada' && typeof stopScadaStream === 'function') {
     stopScadaStream();
@@ -724,17 +735,21 @@ function onLogin(user) {
   // Reset all role-gated elements before applying role
   el('nav-reports-item').classList.add('hidden');
   el('dash-reports-tile').classList.add('hidden');
+  el('settings-tools-section').classList.add('hidden');
   el('settings-admin-section').classList.add('hidden');
   el('settings-widgets-section').classList.add('hidden');
   if (isSupervisorLevel(user.role)) {
     el('nav-reports-item').classList.remove('hidden');
     el('dash-reports-tile').classList.remove('hidden');
+    el('settings-tools-section').classList.remove('hidden');
     el('settings-admin-section').classList.remove('hidden');
     el('settings-widgets-section').classList.remove('hidden');
   }
   // SCADA Dashboard — start hidden, reveal if this role is in the server allow-list
   el('nav-scada-item').classList.add('hidden');
   el('settings-scada-roles-row')?.classList.toggle('hidden', user.role !== 'admin');
+  // SCADA Alarms settings: supervisors and admins (checked on the server too)
+  el('settings-scada-alarms-row')?.classList.toggle('hidden', !['supervisor', 'admin'].includes(user.role));
   applyScadaVisibility(user);
   // Populate account info on settings screen
   el('settings-full-name').textContent = user.full_name || '—';
@@ -1400,6 +1415,54 @@ async function woImportPdf(file) {
   out.innerHTML = bits.join('<br>');
 }
 
+// "No Changes": fill the form with the most recent saved order before the
+// selected date (normally yesterday's). CFS and comments carry over; time of
+// change is cleared, since nothing changes today. Nothing is saved — the
+// supervisor reviews and presses Save, as with the PDF import.
+async function woFillNoChanges() {
+  const out = el('wo-import-result');
+  const date = el('wo-date').value;
+  el('wo-error').classList.add('hidden');
+  if (!date) return showToast('Pick a date first.', 'error');
+  const rows = [...document.querySelectorAll('#wo-settings-body .wo-edit-row:not(.wo-edit-computed)')];
+  if (!rows.length) return;
+  const btn = el('wo-nochange-btn');
+  btn.disabled = true;
+  let prev;
+  try {
+    prev = await api('GET', `/api/water-orders/previous?date=${encodeURIComponent(date)}`);
+  } catch (err) {
+    out.className = 'wo-import-result wo-import-bad';
+    out.textContent = /No earlier/.test(err.message || '') ? 'No earlier water order found to copy.' : 'Failed to load.';
+    return;
+  } finally { btn.disabled = false; }
+  const typed = rows.some(r => r.querySelector('.wo-in-cfs').value.trim() !== '');
+  if (typed && !confirm(`Replace what's in the form for ${fmtDate(date)} with the ${fmtDate(prev.source_date)} order?`)) return;
+
+  const byKey = new Map([...prev.inflow, ...prev.outflow].filter(l => !l.computed)
+    .map(l => [`${prev.inflow.includes(l) ? 'inflow' : 'outflow'}:${l.key}`, l]));
+  let filled = 0;
+  rows.forEach(r => {
+    const cfsEl = r.querySelector('.wo-in-cfs');
+    const l = byKey.get(`${cfsEl.dataset.section}:${cfsEl.dataset.key}`);
+    cfsEl.value = l?.cfs == null ? '' : String(l.cfs);
+    r.querySelector('.wo-in-time').value = '';
+    r.querySelector('.wo-in-comments').value = l?.comments || '';
+    r.classList.toggle('wo-row-imported', l?.cfs != null);
+    if (l?.cfs != null) filled++;
+  });
+  recalcWaterOrderTotals();
+
+  // Yesterday is the usual case; say so plainly when the copy is older.
+  const [y, m, d] = date.split('-').map(Number);
+  const dayBefore = new Date(y, m - 1, d - 1);
+  const isYesterday = prev.source_date === `${dayBefore.getFullYear()}-${String(dayBefore.getMonth() + 1).padStart(2, '0')}-${String(dayBefore.getDate()).padStart(2, '0')}`;
+  out.className = 'wo-import-result ' + (isYesterday ? 'wo-import-ok' : 'wo-import-warn');
+  out.innerHTML = `Filled ${filled} line${filled === 1 ? '' : 's'} from the ${escHtml(fmtDate(prev.source_date))} order`
+    + (isYesterday ? '.' : ` — the most recent one before ${escHtml(fmtDate(date))}.`)
+    + '<br>Time of change was cleared. Check the values, then press Save Water Order.';
+}
+
 function initWaterOrdersPanel() {
   const dateInput = el('wo-date');
   if (!dateInput.value) dateInput.value = pacificToday();
@@ -1408,6 +1471,7 @@ function initWaterOrdersPanel() {
   el('wo-date-next').onclick = () => woStepDate(1);
 
   el('wo-pdf-btn').onclick = openWoPdfModal;
+  el('wo-nochange-btn').onclick = woFillNoChanges;
   el('wo-today-btn').onclick = () => {
     dateInput.value = pacificToday();
     loadWaterOrderForm(dateInput.value);
@@ -1508,6 +1572,7 @@ function onLogout() {
   // Hide role-gated elements so next login starts clean
   el('nav-reports-item').classList.add('hidden');
   el('dash-reports-tile').classList.add('hidden');
+  el('settings-tools-section').classList.add('hidden');
   el('settings-admin-section').classList.add('hidden');
   el('settings-widgets-section').classList.add('hidden');
   sprayOnLogout();
@@ -1644,10 +1709,14 @@ el('att-preview-download').addEventListener('click', () => {
   const { url, name, isPdf } = _attPreviewCurrent;
   if (isPdf) {
     window.open(url, '_blank');
-  } else {
-    const a = document.createElement('a');
-    a.href = url; a.download = name; a.click();
+    return;
   }
+  // Fetched into a blob so it saves under its own name (also works for photos
+  // still waiting to upload, which are blob: URLs)
+  fetch(url, { credentials: 'same-origin' })
+    .then(r => { if (!r.ok) throw new Error(); return r.blob(); })
+    .then(blob => downloadBlob(blob, name))
+    .catch(() => showToast('Download failed', 'error'));
 });
 
 const HIST_PAGE = 10;   // rows shown initially, and added per "Load More"
@@ -1683,25 +1752,49 @@ async function openHistoryModal(type, id, label) {
       rowList.forEach(r => {
         const d = fmtDate(r.reading_date);
         const t = r.reading_time ? r.reading_time.slice(0, 5) : '';
-        const valCells = cols.map(c => `<td>${r[c.key] != null ? r[c.key] : '—'}</td>`).join('');
+        const valCells = cols.map(c => `<td>${r[c.key] != null ? r[c.key] : '—'}${
+          type === 'canal' && c.key === 'totalizer' && r.adjusted_af != null ? ' <span class="hist-adj-tag" title="Adjusted — entered ' + escHtml(String(r.totalizer_reading_af ?? 'blank')) + '">adj.</span>' : ''}</td>`).join('');
 
         const showDel = canDeleteAll ||
           (isSupervisorLevel(role) && isWithin24h(r.reading_date, r.reading_time)) ||
           (r.entered_by === username && isWithin24h(r.reading_date, r.reading_time));
+        // Canal readings can be edited (and the edit is tracked): water planners,
+        // supervisors and admins any time; others their own within 24 hours.
+        const showEdit = type === 'canal' && (isSupervisorLevel(role) ||
+          (r.entered_by === username && isWithin24h(r.reading_date, r.reading_time)));
+        const edited = type === 'canal' && r.adjusted_date
+          ? `<details class="hist-adj"><summary>Edited ${escHtml(fmtDate(r.adjusted_date))}${r.adjusted_time ? ' ' + escHtml(r.adjusted_time) : ''} by ${escHtml(r.adjusted_by_name || r.adjusted_by || '?')}</summary>
+              <div class="hist-adj-note">${escHtml(r.adjusted_note || '')}</div></details>` : '';
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
           <td>${d}${t ? `<div class="hist-time">${t}</div>` : ''}</td>
           ${valCells}
-          <td class="hist-notes">${r.notes || ''}</td>
-          <td>${showDel ? `<button class="hist-del-btn" data-id="${r.id}">${icon('delete')}</button>` : ''}</td>`;
+          <td class="hist-notes">${r.notes ? escHtml(r.notes) : ''}</td>
+          <td class="hist-actions">${showEdit ? `<button class="hist-edit-btn" data-id="${r.id}" title="Edit reading" aria-label="Edit reading">&#9998;</button>` : ''}${
+            showDel ? `<button class="hist-del-btn" data-id="${r.id}">${icon('delete')}</button>` : ''}</td>`;
         tbody.appendChild(tr);
+        // The edit trail gets its own line under the reading, so it stays
+        // readable on a phone while the table scrolls sideways
+        if (edited) {
+          tr.classList.add('hist-has-adj');
+          const at = document.createElement('tr');
+          at.className = 'hist-adj-row';
+          at.innerHTML = `<td colspan="${cols.length + 3}">${edited}</td>`;
+          tbody.appendChild(at);
+        }
+
+        if (showEdit) {
+          tr.querySelector('.hist-edit-btn').addEventListener('click', () =>
+            openCanalEdit(r.id, () => openHistoryModal(type, id, label)));
+        }
 
         if (showDel) {
           tr.querySelector('.hist-del-btn').addEventListener('click', async () => {
             if (!confirm('Delete this reading?')) return;
             try {
               await api('DELETE', `/api/history/${type}/${r.id}`);
+              if (tr.nextElementSibling?.classList.contains('hist-adj-row')) tr.nextElementSibling.remove();
               tr.remove();
               if (!tbody.children.length) {
                 body.innerHTML = '<div class="placeholder-msg" style="padding:16px">No history found.</div>';
@@ -1746,6 +1839,86 @@ async function openHistoryModal(type, id, label) {
     body.innerHTML = `<div class="placeholder-msg" style="color:var(--red-light);padding:16px">${err.message}</div>`;
   }
 }
+
+/* ── Canal reading edit (History → ✎) ─────────────────────────────────────────
+   Opens on top of the History popup. The server decides who may edit (water
+   planners / supervisors / admins any reading; others their own within 24 h)
+   and stamps adjusted_by / date / time itself — the read-only fields here only
+   show what will be saved. A new totalizer is stored in adjusted_af; the
+   operator's entry is kept. The adjustment note is prefilled with the previous
+   reading and needs a reason added (checked here and on the server). */
+let _canalEdit = null;
+async function openCanalEdit(readingId, onSaved) {
+  const modal = el('canal-edit-modal');
+  el('canal-edit-error').classList.add('hidden');
+  el('canal-edit-meta').innerHTML = 'Loading…';
+  modal.classList.remove('hidden');
+  try {
+    const r = await api('GET', `/api/canal-readings/${readingId}`);
+    _canalEdit = { r, onSaved };
+    const f = canalFields(r.structure_type);
+    const has = v => v != null && v !== '';
+    const show = {
+      flow: f.flow || has(r.instantaneous_flow_cfs), totalizer: f.totalizer || has(r.totalizer_reading_af) || has(r.adjusted_af),
+      gate: f.gate || has(r.gate_setting), head: f.head || has(r.head_reading_ft), derived: f.derived || has(r.derived_flow_cfs),
+    };
+    document.querySelectorAll('#canal-edit-modal .ce-f').forEach(g => g.classList.toggle('hidden', !show[g.dataset.f]));
+    el('ce-head-label').textContent = f.headLabel || 'Head (ft)';
+    el('canal-edit-meta').innerHTML = `<strong>${escHtml(r.structure_name)}</strong><br>
+      Entered by ${escHtml(r.entered_by_name || r.entered_by || '?')}`;
+    el('ce-date').value = r.reading_date;
+    el('ce-time').value = r.reading_time || '';
+    el('ce-flow').value = r.instantaneous_flow_cfs ?? '';
+    el('ce-totalizer').value = r.adjusted_af ?? r.totalizer_reading_af ?? '';
+    el('ce-totalizer-hint').textContent = r.adjusted_af != null
+      ? `Already adjusted — operator entered ${r.totalizer_reading_af ?? 'blank'}. Enter that number to remove the adjustment.`
+      : 'The operator’s entry is kept; a changed number is saved as the adjusted reading.';
+    el('ce-gate').value = r.gate_setting ?? '';
+    el('ce-head').value = r.head_reading_ft ?? '';
+    el('ce-derived').value = r.derived_flow_cfs ?? '';
+    el('ce-notes').value = r.notes ?? '';
+    el('ce-adj-by').value = r.adjuster.name;
+    el('ce-adj-date').value = r.adjuster.date;
+    el('ce-adj-time').value = r.adjuster.time;
+    el('ce-adj-note').value = r.prefill;
+  } catch (err) {
+    el('canal-edit-meta').innerHTML = '';
+    showError('canal-edit-error', err.message || 'Failed to load.');
+    _canalEdit = null;
+  }
+}
+function closeCanalEdit() {
+  el('canal-edit-modal').classList.add('hidden');
+  _canalEdit = null;
+}
+el('canal-edit-close').addEventListener('click', closeCanalEdit);
+el('canal-edit-cancel').addEventListener('click', closeCanalEdit);
+el('canal-edit-modal').addEventListener('click', e => { if (e.target === el('canal-edit-modal')) closeCanalEdit(); });
+el('canal-edit-save').addEventListener('click', async () => {
+  if (!_canalEdit) return;
+  const { r, onSaved } = _canalEdit;
+  el('canal-edit-error').classList.add('hidden');
+  const note = el('ce-adj-note').value.trim();
+  const pre = r.prefill.trim();
+  const reason = (note.startsWith(pre) ? note.slice(pre.length) : note).replace(/^\s*reason:\s*/i, '').trim();
+  if (!reason) return showError('canal-edit-error', 'Add a brief reason for the change after "Reason:".');
+  if (!el('ce-date').value || !el('ce-time').value) return showError('canal-edit-error', 'Date and time are required.');
+  const done = beginSave(el('canal-edit-save'));
+  try {
+    await api('PUT', `/api/canal-readings/${r.reading_id}`, {
+      reading_date: el('ce-date').value, reading_time: el('ce-time').value,
+      instantaneous_flow_cfs: el('ce-flow').value, totalizer: el('ce-totalizer').value,
+      gate_setting: el('ce-gate').value, head_reading_ft: el('ce-head').value,
+      derived_flow_cfs: el('ce-derived').value, notes: el('ce-notes').value, adjusted_note: note,
+    });
+    closeCanalEdit();
+    showToast('Reading updated', 'success');
+    canalLoaded = false;   // the Canal screen re-reads its last readings next visit
+    onSaved?.();
+  } catch (err) {
+    showError('canal-edit-error', err.message);
+  } finally { done(); }
+});
 
 /* ── Notes history ───────────────────────────────────────────────────────────
    Every past note for a reading item, newest first. Rendered in the shared
@@ -1971,19 +2144,26 @@ function createReadingRow({ type, id, label, prev, prevDate, prevNotes, unit, de
     </div>
   `;
 
-  // Auto-calculate difference
+  // Auto-calculate difference. The Diff box turns red (background) when the
+  // meter went backwards, or an hour meter (pump / compressor) gained more than
+  // 24 hours — a cue to double-check before saving; it doesn't block the save.
   const currentInput = row.querySelector('.rr-current');
   const diffInput    = row.querySelector('.rr-diff');
+  const isHourMeter  = type === 'pump' || type === 'compressor';
 
   currentInput.addEventListener('input', () => {
     const cur = parseFloat(currentInput.value);
     if (!isNaN(cur) && prevVal != null) {
       const diff = cur - prevVal;
       diffInput.value = (diff >= 0 ? '+' : '') + diff.toFixed(decimals);
-      diffInput.classList.toggle('neg', diff < 0);
+      const bad = diff < 0 || (isHourMeter && diff > 24);
+      diffInput.classList.toggle('rr-bad', bad);
+      diffInput.title = diff < 0 ? 'Lower than the previous reading'
+                      : bad ? 'More than 24 hours since the previous reading' : '';
     } else {
       diffInput.value = '';
-      diffInput.classList.remove('neg');
+      diffInput.classList.remove('rr-bad');
+      diffInput.title = '';
     }
   });
 
@@ -2046,7 +2226,24 @@ async function savePPReadings(section, saveBtn, status, name) {
     return;
   }
 
+  // Anything that went backwards or is way off: ask before saving. Nothing
+  // flagged saves straight through, as before.
   saveBtn.disabled = true;
+  saveBtn.textContent = 'Checking…';
+  ppClearFlags(section);
+  const toCheck = [
+    ...pump_readings.map(r => ({ type: 'pump', id: String(r.position_id), value: r.hour_reading })),
+    ...compressor_readings.map(r => ({ type: 'compressor', id: String(r.compressor_id), value: r.hour_reading })),
+    ...pge_readings.map(r => ({ type: 'pge', id: String(r.pge_meter_id), value: r.kwh_reading })),
+    ...monitor_readings.map(r => ({ type: 'monitor', id: String(r.monitor_id), value: r.kwh_reading })),
+  ];
+  const issues = await ppCheckReadings(section, readingDate, readingTime, toCheck);
+  if (issues.length && await ppAskAboutIssues(section, issues, name) === 'edit') {
+    saveBtn.disabled = false;
+    saveBtn.textContent = saveBtn.dataset.label;
+    return;
+  }
+
   saveBtn.textContent = 'Saving…';
   status.textContent = '';
   status.className = 'save-status';
@@ -2114,6 +2311,80 @@ async function savePPReadings(section, saveBtn, status, name) {
     saveBtn.disabled = false;
     saveBtn.textContent = saveBtn.dataset.label;
   }
+}
+
+// ── Pumping Plant save check ──
+// The server compares each reading with the meter's history (went backwards,
+// more hours than have passed, a kWh jump far beyond anything recent). If it
+// can't be reached (offline, slow), fall back to the one check the screen can
+// make on its own: lower than the Prev column.
+async function ppCheckReadings(section, date, time, readings) {
+  try {
+    const r = await Promise.race([
+      api('POST', '/api/readings/pumping-plant/check', { reading_date: date, reading_time: time, readings }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000)),
+    ]);
+    return r.issues || [];
+  } catch {
+    const out = [];
+    readings.forEach(x => {
+      const row = section.querySelector(`.reading-row[data-type="${x.type}"][data-id="${CSS.escape(x.id)}"]`);
+      const prev = parseFloat(row?.querySelector('.rr-prev')?.value);
+      if (Number.isFinite(prev) && x.value < prev - 1e-6) {
+        out.push({ type: x.type, id: x.id, text: `Went backwards: ${x.value} is lower than the last reading, ${prev}.` });
+      }
+    });
+    return out;
+  }
+}
+
+const ppRowFor = (section, i) => section.querySelector(`.reading-row[data-type="${i.type}"][data-id="${CSS.escape(String(i.id))}"]`);
+const ppRowLabel = row => row?.querySelector('.rr-label')?.getAttribute('title') || 'Reading';
+
+function ppClearFlags(section) {
+  section.querySelectorAll('.reading-row.rr-flagged').forEach(r => r.classList.remove('rr-flagged'));
+  section.querySelectorAll('.rr-flag-msg').forEach(m => m.remove());
+}
+
+// Resolves 'save' (Save Anyway) or 'edit' (Edit Readings). On edit the flagged
+// rows are highlighted with the message under each and the first one focused;
+// the flag clears as soon as that reading is changed.
+function ppAskAboutIssues(section, issues, name) {
+  const modal = el('pp-check-modal');
+  const n = new Set(issues.map(i => `${i.type}:${i.id}`)).size;
+  el('pp-check-intro').textContent = `${n} ${name} reading${n === 1 ? ' looks' : 's look'} out of the ordinary:`;
+  el('pp-check-list').innerHTML = issues.map(i =>
+    `<li><strong>${escHtml(ppRowLabel(ppRowFor(section, i)))}</strong> — ${escHtml(i.text)}</li>`).join('');
+  modal.classList.remove('hidden');
+  return new Promise(resolve => {
+    const done = choice => {
+      modal.classList.add('hidden');
+      el('pp-check-edit').onclick = el('pp-check-save').onclick = null;
+      if (choice === 'edit') {
+        let first = null;
+        issues.forEach(i => {
+          const row = ppRowFor(section, i);
+          if (!row) return;
+          row.classList.add('rr-flagged');
+          const msg = document.createElement('div');
+          msg.className = 'rr-flag-msg';
+          msg.textContent = `⚠ ${i.text}`;
+          row.appendChild(msg);
+          const input = row.querySelector('.rr-current');
+          input.addEventListener('input', () => {
+            row.classList.remove('rr-flagged');
+            row.querySelectorAll('.rr-flag-msg').forEach(m => m.remove());
+          }, { once: true });
+          first = first || input;
+        });
+        section.classList.remove('collapsed');
+        if (first) { first.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => first.focus(), 300); }
+      }
+      resolve(choice);
+    };
+    el('pp-check-edit').onclick = () => done('edit');
+    el('pp-check-save').onclick = () => done('save');
+  });
 }
 
 /* ── Wells ───────────────────────────────────────────────────────────────── */
@@ -4280,411 +4551,890 @@ el('canal-issue-list').addEventListener('click', async e => {
 });
 
 // ── Dirt Work Issues ─────────────────────────────────────────────────────────
-let dirtWorkIssues    = [];
-let dirtWorkLoaded    = false;
-let dirtWorkShowResolved = false;
-let _dirtFilterPool   = '';
-let _dirtFilterType   = '';
-let _dirtFilterQ      = '';
-let dirtWorkNewLat    = null;
-let dirtWorkNewLon    = null;
-let dirtWorkNewPhotos = [];
+// ── Dirt Work (map + list) ────────────────────────────────────────────────────
+// Dirt Work opens on a Map / List choice.
+// Map: shows where you are; Outline (tap around an area) or Point (tap one spot),
+// then Redo / Cancel / Add Details. Open entries are red, repaired ones green.
+// Open entries always show; the date range at the top picks which repaired ones
+// show (by reported date). History lists what's on the map.
+// List: every entry, grouped by pool, open first. Expand for details, photos, a
+// map of just that entry, Assigned To and Mark Repaired (note + optional photo).
+// New entries and repairs are saved on the phone first (IndexedDB, photos too)
+// and sent when there's a connection, so they work with no signal.
+// Server: /api/dirt-work (see server.js). Photos: maintenance_attachments with
+// table_name 'dirt_work_issues', file_type 'photo' or 'after_photo'.
+const DIRT = {
+  TYPES: ['Washout', 'Grading/Berm Work', 'Other'],
+  SEVERITIES: ['Low', 'Medium', 'High', 'Urgent'],
+  POOLS: [1, 2, 3, 4, 5, 6, 7, 8],
+  OPEN_COLOR: '#e53935',
+  DONE_COLOR: '#2e9e44',
+  CACHE_KEY: 'wm.dirt.cache',
+  PREFS_KEY: 'wm.dirt.prefs',
+  SYNC_EVERY_MS: 120000,
+};
 
-async function initDirtWorkScreen() {
-  // Refresh assignee options (users + roles) and data on every visit.
-  await Promise.all([loadUsersList(), loadRolesList()]);
-  el('dirt-issue-assigned').innerHTML = assigneeSelectOptions('');
-  loadDirtWorkIssues();
+let dirtRows = [];          // from the server (or the cached copy when offline)
+let dirtPending = [];       // waiting to upload (IndexedDB)
+let dirtPrefs = null;
+let dirtMap = null, dirtLayer = null, dirtDraftLayer = null;
+let dirtSyncing = false, dirtSyncError = null, dirtWired = false;
+let dirtLoc = { marker: null, circle: null, watch: null, centred: false };
+const dirtDraw = { mode: null, pts: [] };
+let dirtFormPhotos = [];    // [{ blob, name, url }] for the new-entry form
+let dirtDraftGeom = null;
 
-  // Wire listeners only once.
-  if (dirtWorkLoaded) return;
-  dirtWorkLoaded = true;
+// ── storage ──
+function dirtLoadPrefs() {
+  if (dirtPrefs) return;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(DIRT.PREFS_KEY) || '{}') || {}; } catch { /* */ }
+  dirtPrefs = Object.assign({ range: '30', customFrom: '', customTo: '', listShow: 'all' }, saved);
+}
+function dirtSavePrefs() { try { localStorage.setItem(DIRT.PREFS_KEY, JSON.stringify(dirtPrefs)); } catch { /* */ } }
 
-  el('dirt-filter-pool').addEventListener('change', () => { _dirtFilterPool = el('dirt-filter-pool').value; applyDirtFilters(); });
-  el('dirt-filter-type').addEventListener('change', () => { _dirtFilterType = el('dirt-filter-type').value; applyDirtFilters(); });
-  let _dqT;
-  el('dirt-filter-q').addEventListener('input', () => {
-    clearTimeout(_dqT);
-    _dqT = setTimeout(() => { _dirtFilterQ = el('dirt-filter-q').value.trim(); applyDirtFilters(); }, 250);
+function dirtDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('watermark-dirt', 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore('pending', { keyPath: 'key' });
+    req.onsuccess = e => resolve(e.target.result);
+    req.onerror = () => reject(req.error);
   });
-
-  el('dirt-issue-date').value = todayISO();
-
-  el('dirt-new-issue-btn').addEventListener('click', () => {
-    el('dirt-new-issue-form').classList.remove('hidden');
-    el('dirt-new-issue-btn').classList.add('hidden');
+}
+async function dirtStore(mode, fn) {
+  const db = await dirtDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('pending', mode);
+    const out = fn(tx.objectStore('pending'));
+    tx.oncomplete = () => resolve(out?.result);
+    tx.onerror = () => reject(tx.error);
   });
+}
+const dirtPendingAll = () => dirtStore('readonly', s => s.getAll()).then(r => r || []).catch(() => []);
+const dirtPendingPut = item => dirtStore('readwrite', s => s.put(item));
+const dirtPendingDel = key => dirtStore('readwrite', s => s.delete(key));
 
-  el('dirt-cancel-btn').addEventListener('click', () => {
-    el('dirt-new-issue-form').classList.add('hidden');
-    el('dirt-new-issue-btn').classList.remove('hidden');
-    el('dirt-new-error').classList.add('hidden');
-    resetDirtNewForm();
-  });
-
-  el('dirt-new-loc-btn').addEventListener('click', () => {
-    if (!navigator.geolocation) return showToast('Geolocation not available', 'error');
-    el('dirt-new-loc-btn').disabled = true;
-    navigator.geolocation.getCurrentPosition(pos => {
-      dirtWorkNewLat = pos.coords.latitude;
-      dirtWorkNewLon = pos.coords.longitude;
-      el('dirt-new-coords').textContent = `${dirtWorkNewLat.toFixed(6)}, ${dirtWorkNewLon.toFixed(6)}`;
-      el('dirt-new-map-btn').classList.remove('hidden');
-      el('dirt-new-loc-btn').disabled = false;
-    }, () => {
-      showToast('Could not get location', 'error');
-      el('dirt-new-loc-btn').disabled = false;
-    });
-  });
-
-  el('dirt-new-map-btn').addEventListener('click', () => {
-    const lat = dirtWorkNewLat ?? 36.5;
-    const lon = dirtWorkNewLon ?? -119.5;
-    openGPSMapPick(lat, lon, (newLat, newLon) => {
-      dirtWorkNewLat = newLat;
-      dirtWorkNewLon = newLon;
-      el('dirt-new-coords').textContent = `${newLat.toFixed(6)}, ${newLon.toFixed(6)}`;
-    });
-  });
-
-  // Photo picker for new issue
-  const dirtNewPhotoInput = document.createElement('input');
-  dirtNewPhotoInput.type = 'file';
-  dirtNewPhotoInput.accept = 'image/*';
-  dirtNewPhotoInput.multiple = true;
-  dirtNewPhotoInput.style.display = 'none';
-  document.body.appendChild(dirtNewPhotoInput);
-
-  el('dirt-new-photo-btn').addEventListener('click', () => dirtNewPhotoInput.click());
-
-  dirtNewPhotoInput.addEventListener('change', async () => {
-    const files = [...dirtNewPhotoInput.files];
-    dirtNewPhotoInput.value = '';
-    if (!files.length) return;
-    const entries = files.map(f => ({ file: f, gps: null }));
-    dirtWorkNewPhotos.push(...entries);
-    renderDirtNewPhotoList();
-    await Promise.all(entries.map(async entry => {
-      entry.gps = await readExifGPS(entry.file);
-      if (entry.gps) renderDirtNewPhotoList();
-    }));
-  });
-
-  el('dirt-new-photo-list').addEventListener('click', e => {
-    const rm = e.target.closest('.maint-aq-remove');
-    if (rm) {
-      dirtWorkNewPhotos.splice(parseInt(rm.dataset.idx), 1);
-      renderDirtNewPhotoList();
-    }
-  });
-
-  el('dirt-submit-btn').addEventListener('click', async () => {
-    clearError('dirt-new-error');
-    const desc = el('dirt-issue-desc').value.trim();
-    if (!desc) return showError('dirt-new-error', 'Description is required');
-    const _save = beginSave(el('dirt-submit-btn'));
-    try {
-      const photoGPS = dirtWorkNewPhotos.find(p => p.gps)?.gps ?? null;
-      const lat = dirtWorkNewLat ?? photoGPS?.lat ?? null;
-      const lon = dirtWorkNewLon ?? photoGPS?.lon ?? null;
-      const body = {
-        pool:           el('dirt-issue-pool').value || null,
-        work_type:      el('dirt-issue-type').value || null,
-        description:    desc,
-        location_notes: el('dirt-issue-location').value.trim() || null,
-        assigned_to:    el('dirt-issue-assigned').value || null,
-        reported_date:  el('dirt-issue-date').value || null,
-        notes:          el('dirt-issue-notes').value.trim() || null,
-        gps_lat:        lat,
-        gps_lon:        lon,
-      };
-      const newIssue = await api('POST', '/api/dirt-work-issues', body);
-      if (dirtWorkNewPhotos.length) {
-        const entityName = `dirt-pool${body.pool || 'x'}`;
-        const pending = dirtWorkNewPhotos.map(p => ({ file: p.file, fileType: 'photo' }));
-        await doUploadIssueAttachments(newIssue.issue_id, 'dirt_work_issues', pending, entityName);
-      }
-      el('dirt-new-issue-form').classList.add('hidden');
-      el('dirt-new-issue-btn').classList.remove('hidden');
-      resetDirtNewForm();
-      await loadDirtWorkIssues();
-      showToast('Issue submitted', 'success');
-      refreshMaintenanceBadges();
-    } catch (err) {
-      showError('dirt-new-error', err.message);
-    } finally {
-      _save();
-    }
-  });
-
-  el('dirt-show-resolved-btn').addEventListener('click', () => {
-    dirtWorkShowResolved = !dirtWorkShowResolved;
-    el('dirt-show-resolved-btn').textContent = dirtWorkShowResolved ? 'Hide Resolved' : 'Show Resolved';
-    loadDirtWorkIssues();
+function dirtUuid() {
+  try { if (crypto.randomUUID) return crypto.randomUUID(); } catch { /* */ }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16);
   });
 }
 
-function resetDirtNewForm() {
-  dirtWorkNewPhotos = [];
-  dirtWorkNewLat = null;
-  dirtWorkNewLon = null;
-  el('dirt-issue-pool').value = '';
-  el('dirt-issue-type').value = '';
-  el('dirt-issue-desc').value = '';
-  el('dirt-issue-location').value = '';
-  el('dirt-issue-assigned').value = '';
-  el('dirt-issue-date').value = todayISO();
-  el('dirt-issue-notes').value = '';
-  el('dirt-new-coords').textContent = '';
-  el('dirt-new-map-btn').classList.add('hidden');
-  renderDirtNewPhotoList();
-}
-
-function renderDirtNewPhotoList() {
-  const listEl = el('dirt-new-photo-list');
-  if (!dirtWorkNewPhotos.length) { listEl.innerHTML = ''; return; }
-  listEl.innerHTML = dirtWorkNewPhotos.map((p, i) => `
-    <div class="maint-aq-item">
-      <span class="maint-aq-badge">PIC</span>
-      <span style="flex:1;font-size:0.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(p.file.name)}</span>
-      <button class="maint-aq-remove" data-idx="${i}">×</button>
-    </div>`).join('');
-}
-
-async function loadDirtWorkIssues() {
+// Phone photos are big: shrink to 2000 px JPEG before storing / sending.
+// Anything the browser can't decode is kept as it is.
+async function dirtShrinkPhoto(file) {
   try {
-    dirtWorkIssues = await api('GET', `/api/dirt-work-issues?include_resolved=${dirtWorkShowResolved}`);
-    populateDirtFilterDropdowns();
-    applyDirtFilters();
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    if (blob && blob.size < file.size) return { blob, name: file.name.replace(/\.[^.]+$/, '') + '.jpg' };
+  } catch { /* keep original */ }
+  return { blob: file, name: file.name || 'photo.jpg' };
+}
+
+// ── helpers ──
+const dirtIsOpen = r => r.status !== 'resolved';
+const dirtColor = r => (dirtIsOpen(r) ? DIRT.OPEN_COLOR : DIRT.DONE_COLOR);
+const dirtMine = r => r.entered_by === currentUser?.username;
+const dirtCanEdit = r => dirtMine(r) || isSupervisorLevel(currentUser?.role);
+function dirtFmtDate(d) {
+  if (!d) return '';
+  const sameYear = String(d).slice(0, 4) === String(new Date().getFullYear());
+  return localDateStr(d, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+}
+const dirtTitle = r => `Pool ${r.pool || '?'} — ${r.work_type || 'Dirt Work'}`;
+function dirtGeom(r) {
+  if (r.geometry && r.geometry.type) return r.geometry;
+  if (r.gps_lat != null && r.gps_lon != null) return { type: 'Point', coordinates: [Number(r.gps_lon), Number(r.gps_lat)] };
+  return null;
+}
+function dirtCentre(r) {
+  const g = dirtGeom(r);
+  if (!g) return null;
+  if (g.type === 'Point') return { lat: g.coordinates[1], lon: g.coordinates[0] };
+  const ring = g.coordinates[0].slice(0, -1);
+  return { lat: ring.reduce((t, c) => t + c[1], 0) / ring.length, lon: ring.reduce((t, c) => t + c[0], 0) / ring.length };
+}
+const dirtPhotoUrl = p => `/uploads/${String(p.path).split('/').map(encodeURIComponent).join('/')}`;
+
+// Server rows plus anything waiting on this phone: new entries show as open
+// with "waiting to upload"; a waiting repair shows its entry as repaired.
+function dirtAllRows() {
+  const rows = dirtRows.map(r => {
+    const rep = dirtPending.find(p => p.kind === 'repair' && p.issue_id === r.issue_id);
+    return rep ? { ...r, status: 'resolved', resolved_date: rep.date, resolved_by: rep.owner,
+                   resolved_by_name: currentUser?.full_name, resolution_notes: rep.notes, _pendingRepair: true } : r;
+  });
+  for (const p of dirtPending) {
+    if (p.kind !== 'create' || (p.issue_id && rows.some(r => r.issue_id === p.issue_id))) continue;
+    rows.push({ ...p.payload, issue_id: null, _key: p.key, _pending: true, _error: p.error || null,
+                status: 'open', entered_by: p.owner, entered_by_name: p.payload.reported_by,
+                photos: [], _localPhotos: p.photos.length });
+  }
+  return rows;
+}
+
+function dirtInRange(r) {
+  if (dirtIsOpen(r)) return true;                       // open: always shown
+  const f = dirtPrefs.range;
+  if (f === 'all') return true;
+  const at = new Date(`${r.reported_date || '1970-01-01'}T${r.reported_time || '00:00'}`);
+  if (f === 'year') return at.getFullYear() === new Date().getFullYear();
+  if (f === '6m') { const from = new Date(); from.setMonth(from.getMonth() - 6); return at >= from; }
+  if (f === 'custom') {
+    const from = dirtPrefs.customFrom ? new Date(`${dirtPrefs.customFrom}T00:00`) : null;
+    const to   = dirtPrefs.customTo   ? new Date(`${dirtPrefs.customTo}T23:59:59.999`) : null;
+    return (!from || at >= from) && (!to || at <= to);
+  }
+  return (Date.now() - at.getTime()) / 86400000 <= Number(f);
+}
+
+// ── data ──
+async function dirtLoad() {
+  dirtPending = await dirtPendingAll();
+  try {
+    dirtRows = await api('GET', '/api/dirt-work');
+    try { localStorage.setItem(DIRT.CACHE_KEY, JSON.stringify(dirtRows)); } catch { /* too big: fine */ }
   } catch {
-    el('dirt-issue-list').innerHTML = `<div class="placeholder-msg">Failed to load.</div>`;
+    try { dirtRows = JSON.parse(localStorage.getItem(DIRT.CACHE_KEY) || '[]') || []; } catch { dirtRows = []; }
+    if (!dirtRows.length && !dirtPending.length) throw new Error('Failed to load.');
   }
+  dirtRefresh();
 }
 
-function populateDirtFilterDropdowns() {
-  const pSel = el('dirt-filter-pool');
-  const prevPool = pSel.value;
-  const pools = [...new Set(dirtWorkIssues.map(i => i.pool).filter(Boolean))].sort((a, b) => Number(a) - Number(b));
-  pSel.innerHTML = '<option value="">All Pools</option>' +
-    pools.map(p => `<option value="${escHtml(p)}"${p === prevPool ? ' selected' : ''}>Pool ${escHtml(p)}</option>`).join('');
-
-  const tSel = el('dirt-filter-type');
-  const prevType = tSel.value;
-  const types = [...new Set(dirtWorkIssues.map(i => i.work_type).filter(Boolean))].sort();
-  tSel.innerHTML = '<option value="">All Types</option>' +
-    types.map(t => `<option value="${escHtml(t)}"${t === prevType ? ' selected' : ''}>${escHtml(t)}</option>`).join('');
+function dirtRefresh() {
+  const all = dirtAllRows();
+  const open = all.filter(dirtIsOpen).length;
+  el('dirt-tile-open').textContent = open ? `${open} open` : '';
+  const waiting = dirtPending.filter(p => p.owner === currentUser?.username).length;
+  el('dirt-tile-pending').textContent = waiting ? `${waiting} waiting to upload` : '';
+  dirtSyncChips();
+  if (!el('dirt-panel-map').classList.contains('hidden')) { dirtRender(); dirtRenderHistory(); }
+  if (!el('dirt-panel-list').classList.contains('hidden')) dirtRenderList();
 }
 
-function applyDirtFilters() {
-  let items = dirtWorkIssues;
-  if (_dirtFilterPool) items = items.filter(i => String(i.pool) === _dirtFilterPool);
-  if (_dirtFilterType) items = items.filter(i => i.work_type === _dirtFilterType);
-  if (_dirtFilterQ) {
-    const q = _dirtFilterQ.toLowerCase();
-    items = items.filter(i =>
-      [i.pool ? `pool ${i.pool}` : '', i.work_type, i.description, i.location_notes,
-       i.action_taken, i.resolution_notes, i.assigned_to, i.entered_by_full_name, i.notes]
-        .some(f => (f || '').toLowerCase().includes(q))
-    );
-  }
-  renderDirtWorkIssues(items);
-}
-
-function renderDirtWorkIssues(items) {
-  const list = el('dirt-issue-list');
-  if (!items.length) {
-    const hasF = _dirtFilterPool || _dirtFilterType || _dirtFilterQ;
-    list.innerHTML = `<div class="placeholder-msg">${hasF ? 'No matching issues.' : `No ${dirtWorkShowResolved ? '' : 'open '}issues.`}</div>`;
-    return;
-  }
-  list.innerHTML = items.map(issue => {
-    const statusClass = issue.status.replace('_', '-');
-    const poolLabel   = issue.pool ? `Pool ${escHtml(issue.pool)}` : 'No Pool';
-    const typeLabel   = issue.work_type ? ` — ${escHtml(issue.work_type)}` : '';
-    const snippet     = (issue.description || '').slice(0, 80) + (issue.description?.length > 80 ? '…' : '');
-    const entityName  = `dirt-pool${issue.pool || 'x'}`.slice(0, 30);
-    const hasGPS      = issue.gps_lat != null && issue.gps_lon != null;
-    return `
-      <div class="equip-issue-item" data-issue-id="${issue.issue_id}" data-entity-name="${entityName}">
-        <div class="equip-issue-header">
-          <div class="equip-issue-meta">
-            <div class="equip-issue-name">${poolLabel}${typeLabel}</div>
-            <div class="equip-issue-snippet">${escHtml(snippet)}</div>
-          </div>
-          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
-            <span class="status-pill ${statusClass}">${issue.status.replace('_',' ')}</span>
-            <span class="equip-issue-date">${issue.reported_date?.slice(0,10) || ''}</span>
-          </div>
-        </div>
-        <div class="equip-issue-body hidden">
-          <div class="form-group">
-            <label>Pool</label>
-            <div style="font-size:0.9rem;padding:6px 0">${issue.pool ? `Pool ${escHtml(issue.pool)}` : '—'}</div>
-          </div>
-          <div class="form-group">
-            <label>Work Type</label>
-            <div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.work_type || '—')}</div>
-          </div>
-          <div class="form-group">
-            <label>Description</label>
-            <div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.description || '')}</div>
-          </div>
-          ${issue.location_notes ? `<div class="form-group"><label>Location Notes</label><div style="font-size:0.9rem;padding:6px 0">${escHtml(issue.location_notes)}</div></div>` : ''}
-          <div class="form-group">
-            <label>Assigned To</label>
-            <select class="ctrl-select issue-assigned">${assigneeSelectOptions(issue.assigned_to)}</select>
-          </div>
-          <div class="form-group">
-            <label>Status</label>
-            <select class="ctrl-select issue-status-select">
-              <option value="open"        ${issue.status==='open'        ?'selected':''}>Open</option>
-              <option value="in_progress" ${issue.status==='in_progress' ?'selected':''}>In Progress</option>
-              <option value="resolved"    ${issue.status==='resolved'    ?'selected':''}>Resolved</option>
-            </select>
-          </div>
-          <div class="form-group issue-action-group" style="${issue.status==='in_progress' ? '' : 'display:none'}">
-            <label>Action Taken</label>
-            <textarea class="ctrl-textarea issue-action-taken" rows="2" placeholder="Describe the action being taken…">${escHtml(issue.action_taken || '')}</textarea>
-          </div>
-          <div class="issue-res-group" style="${issue.status==='resolved' ? '' : 'display:none'}">
-            <div class="form-group">
-              <label>Resolution Notes</label>
-              <textarea class="ctrl-textarea issue-res-notes" rows="2" placeholder="Describe how it was resolved…">${escHtml(issue.resolution_notes || '')}</textarea>
-            </div>
-            <div class="form-group">
-              <label>PO Number</label>
-              <input type="text" class="ctrl-input issue-po-number" value="${escHtml(issue.po_number || '')}" placeholder="Optional">
-            </div>
-            <div class="form-group">
-              <label>Cost ($)</label>
-              <input type="number" class="ctrl-input issue-cost" value="${issue.cost != null ? issue.cost : ''}" placeholder="0.00" min="0" step="0.01">
-            </div>
-          </div>
-          <div class="form-group">
-            <label>Notes</label>
-            <textarea class="ctrl-textarea issue-notes" rows="2" placeholder="Additional notes…">${escHtml(issue.notes || '')}</textarea>
-          </div>
-          <div class="form-group">
-            <div class="maint-attach-btns">
-              <button type="button" class="btn btn-secondary btn-sm issue-pic-btn">${icon('photo')} Photo(s)</button>
-              ${hasGPS ? `<button type="button" class="btn btn-secondary btn-sm dirt-map-btn" data-lat="${issue.gps_lat}" data-lon="${issue.gps_lon}">&#127757; Map</button>
-              <button type="button" class="btn btn-secondary btn-sm dirt-pick-btn" data-lat="${issue.gps_lat}" data-lon="${issue.gps_lon}">&#128204; Update Location</button>` : `<button type="button" class="btn btn-secondary btn-sm dirt-pick-btn" data-lat="" data-lon="">&#128204; Set Location</button>`}
-              ${Number(issue.attachment_count) > 0 ? `<button type="button" class="btn btn-secondary btn-sm issue-files-btn">${icon('attachments')} ${issue.attachment_count} file${issue.attachment_count > 1 ? 's' : ''}</button>` : ''}
-            </div>
-            <div class="maint-attach-queue issue-attach-queue hidden"></div>
-            <div class="maint-hist-attach-area issue-files-area hidden"></div>
-          </div>
-          <div class="error-msg hidden issue-update-error"></div>
-          <button class="btn btn-save issue-save-btn" style="width:100%" data-table="dirt_work_issues">Save Changes</button>
-        </div>
-      </div>`;
-  }).join('');
-
-  // Wire status-change visibility for action/resolution groups
-  list.querySelectorAll('.issue-status-select').forEach(sel => {
-    sel.addEventListener('change', () => {
-      const body = sel.closest('.equip-issue-body');
-      body.querySelector('.issue-action-group').style.display = sel.value === 'in_progress' ? '' : 'none';
-      body.querySelector('.issue-res-group').style.display    = sel.value === 'resolved'    ? '' : 'none';
-    });
+function dirtSyncChips() {
+  const waiting = dirtPending.filter(p => p.owner === currentUser?.username);
+  const failed = waiting.filter(p => p.error);
+  document.querySelectorAll('.dirt-sync-chip').forEach(chip => {
+    chip.classList.remove('warn');
+    if (dirtSyncing) { chip.textContent = 'Uploading…'; return; }
+    if (failed.length) { chip.textContent = `${failed.length} couldn't upload — tap`; chip.classList.add('warn'); return; }
+    if (dirtSyncError) { chip.textContent = 'Upload failed — tap to retry'; chip.classList.add('warn'); return; }
+    if (waiting.length) { chip.textContent = `${waiting.length} waiting to upload`; chip.classList.add('warn'); return; }
+    chip.textContent = navigator.onLine ? 'Synced' : 'Offline';
   });
 }
 
-// Issue list interactions for dirt work (delegated)
-el('dirt-issue-list').addEventListener('click', async e => {
-  const item = e.target.closest('.equip-issue-item');
-  if (!item) return;
+async function dirtUploadPhoto(issueId, photo, fileType, label) {
+  const type = photo.blob.type || 'image/jpeg';
+  const ext = ({ 'image/png': 'png', 'image/heic': 'heic', 'image/heif': 'heif', 'image/webp': 'webp' })[type] || 'jpg';
+  const fd = new FormData();
+  fd.append('file', new File([photo.blob], `${label}_${fileType === 'after_photo' ? 'after' : 'photo'}_${Date.now()}.${ext}`, { type }));
+  const res = await fetch(`/api/maintenance/attachment?table_name=dirt_work_issues&record_id=${issueId}&file_type=${fileType}&category=general`,
+    { method: 'POST', body: fd });
+  // A file the server won't take (400) won't get better on a retry.
+  if (!res.ok && res.status !== 400) throw new Error(`Photo upload: server returned ${res.status}`);
+}
 
-  if (e.target.closest('.equip-issue-header')) {
-    item.querySelector('.equip-issue-body').classList.toggle('hidden');
-    return;
-  }
-
-  if (e.target.classList.contains('issue-pic-btn')) {
-    issueCardActiveId = item.dataset.issueId;
-    issueCardActiveTable = 'dirt_work_issues';
-    issuePicInput.click();
-    return;
-  }
-
-  if (e.target.classList.contains('dirt-map-btn')) {
-    openGPSMap(parseFloat(e.target.dataset.lat), parseFloat(e.target.dataset.lon));
-    return;
-  }
-
-  if (e.target.classList.contains('dirt-pick-btn')) {
-    const lat = parseFloat(e.target.dataset.lat) || 36.5;
-    const lon = parseFloat(e.target.dataset.lon) || -119.5;
-    const issueId = item.dataset.issueId;
-    openGPSMapPick(lat, lon, async (newLat, newLon) => {
-      try {
-        await api('PATCH', `/api/dirt-work-issues/${issueId}`, { gps_lat: newLat, gps_lon: newLon });
-        await loadDirtWorkIssues();
-        showToast('Location updated', 'success');
-      } catch (err) { showToast(err.message, 'error'); }
-    });
-    return;
-  }
-
-  if (e.target.classList.contains('issue-files-btn')) {
-    const area = item.querySelector('.issue-files-area');
-    if (!area.classList.contains('hidden')) { area.classList.add('hidden'); return; }
-    area.classList.remove('hidden');
-    if (area.dataset.loaded) return;
-    area.innerHTML = '<div style="font-size:0.8rem;color:var(--text-dim)">Loading…</div>';
-    try {
-      const atts = await api('GET', `/api/maintenance/attachments?table_name=dirt_work_issues&record_id=${item.dataset.issueId}`);
-      area.dataset.loaded = '1';
-      if (!atts.length) { area.innerHTML = '<div class="maint-att-empty">No files</div>'; return; }
-      area.innerHTML = atts.map(a => {
-        const isPdf = a.mime_type === 'application/pdf' || a.original_name.endsWith('.pdf');
-        const url   = `/uploads/${a.rel_path.split('/').map(encodeURIComponent).join('/')}`;
-        return `<div class="maint-att-item" data-url="${url}" data-pdf="${isPdf}" data-name="${a.original_name.replace(/"/g,'&quot;')}">
-          <div class="maint-att-thumb">${isPdf ? `<span class="maint-att-pdf-icon">${icon('invoice', 28)}</span>` : `<img src="${url}" loading="lazy" alt="">`}</div>
-          <span class="maint-att-type-badge">PIC</span>
-          <div class="maint-att-name">${a.original_name}</div>
-        </div>`;
-      }).join('');
-      area.querySelectorAll('.maint-att-item').forEach(card =>
-        card.addEventListener('click', () => openAttachmentPreview(card.dataset.url, card.dataset.name, card.dataset.pdf === 'true'))
-      );
-    } catch (err) { area.innerHTML = `<div class="maint-att-empty" style="color:var(--red-light)">${err.message}</div>`; }
-    return;
-  }
-
-  if (e.target.classList.contains('issue-save-btn')) {
-    const issueId     = item.dataset.issueId;
-    const status      = item.querySelector('.issue-status-select').value;
-    const actionTaken = item.querySelector('.issue-action-taken').value.trim() || null;
-    const resNotes    = item.querySelector('.issue-res-notes').value.trim()    || null;
-    const poNumber    = item.querySelector('.issue-po-number')?.value.trim()   || null;
-    const costVal     = item.querySelector('.issue-cost')?.value;
-    const cost        = costVal !== '' ? parseFloat(costVal) : null;
-    const notes       = item.querySelector('.issue-notes').value.trim()        || null;
-    const assignedTo  = item.querySelector('.issue-assigned').value             || null;
-    const errEl       = item.querySelector('.issue-update-error');
-    errEl.classList.add('hidden');
-    e.target.disabled = true;
-    try {
-      const pending = issueCardFiles.get(issueId) || [];
-      await api('PATCH', `/api/dirt-work-issues/${issueId}`, {
-        status, action_taken: actionTaken, resolution_notes: resNotes,
-        po_number: poNumber, cost, notes, assigned_to: assignedTo,
-      });
-      if (pending.length) {
-        await doUploadIssueAttachments(issueId, 'dirt_work_issues', pending, item.dataset.entityName);
-        issueCardFiles.delete(issueId);
+// Send everything this user has waiting. Stops at the first network failure
+// and tries again later (every 2 min, when back online, or on a chip tap).
+async function dirtSync() {
+  if (dirtSyncing || !navigator.onLine || !currentUser) { dirtSyncChips(); return; }
+  dirtSyncing = true; dirtSyncChips();
+  let changed = false;
+  try {
+    dirtPending = await dirtPendingAll();
+    for (const item of dirtPending.filter(p => p.owner === currentUser.username && !p.error)) {
+      const label = `dirt-pool${item.payload?.pool || item.pool || 'x'}-${(item.payload?.work_type || 'work').replace(/[^a-z0-9]+/gi, '-')}`.slice(0, 40);
+      if (item.kind === 'create' && !item.issue_id) {
+        const res = await fetch('/api/dirt-work', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify(item.payload) });
+        const body = await res.json().catch(() => ({}));
+        if (res.status >= 400 && res.status < 500 && res.status !== 401) {
+          item.error = body.error || `Server returned ${res.status}`;
+          await dirtPendingPut(item); changed = true;
+          showToast(`Dirt work entry not uploaded: ${item.error}`, 'error');
+          continue;
+        }
+        if (!res.ok) throw new Error(body.error || `Server returned ${res.status}`);
+        item.issue_id = body.issue_id;
+        await dirtPendingPut(item); changed = true;
       }
-      await loadDirtWorkIssues();
-      showToast('Issue updated', 'success');
-      refreshMaintenanceBadges();
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.classList.remove('hidden');
-      e.target.disabled = false;
+      if (item.kind === 'repair' && !item.sent) {
+        const res = await fetch(`/api/dirt-work/${item.issue_id}/repair`, { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes: item.notes }) });
+        if (res.status === 404) { await dirtPendingDel(item.key); changed = true; continue; }
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        item.sent = true;
+        await dirtPendingPut(item); changed = true;
+      }
+      for (const ph of item.photos) {
+        if (ph.done) continue;
+        await dirtUploadPhoto(item.issue_id, ph, item.kind === 'repair' ? 'after_photo' : 'photo', label);
+        ph.done = true;
+        await dirtPendingPut(item);
+      }
+      await dirtPendingDel(item.key); changed = true;
     }
+    dirtSyncError = null;
+  } catch (err) {
+    dirtSyncError = err.message || 'Upload failed';
+  } finally {
+    dirtSyncing = false;
+    dirtPending = await dirtPendingAll();
+    if (changed) {
+      refreshMaintenanceBadges();
+      try { await dirtLoad(); } catch { dirtRefresh(); }
+    } else dirtRefresh();
   }
-});
+}
+
+// ── navigation ──
+async function initDirtWorkScreen() {
+  dirtLoadPrefs();
+  try { await Promise.all([loadUsersList(), loadRolesList()]); } catch { /* Assigned To list may be short offline */ }
+  if (!dirtWired) dirtWire();
+  dirtCloseView();
+  try { await dirtLoad(); } catch { /* the panels show the error */ }
+  dirtSync();
+}
+
+function dirtOpenView(view) {
+  el('dirt-main').classList.add('hidden');
+  el('dirt-panel-map').classList.toggle('hidden', view !== 'map');
+  el('dirt-panel-list').classList.toggle('hidden', view !== 'list');
+  setPanelNav(el('screen-dirt-work'), dirtCloseView, `Dirt Work - ${view === 'map' ? 'Map' : 'List'}`);
+  if (view === 'map') dirtShowMap();
+  else dirtRenderList();
+}
+
+function dirtCloseView() {
+  if (dirtDraw.mode) dirtCancelDraw();
+  dirtCloseSheets();
+  dirtStopLocation();
+  el('dirt-panel-map').classList.add('hidden');
+  el('dirt-panel-list').classList.add('hidden');
+  el('dirt-main').classList.remove('hidden');
+  setPanelNav(el('screen-dirt-work'), () => showScreen('dashboard'), 'Dirt Work');
+}
+
+// ── map ──
+function dirtShowMap() {
+  if (typeof L === 'undefined') {
+    el('dirt-wrap').innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+    return;
+  }
+  el('dirt-range').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.range === dirtPrefs.range));
+  el('dirt-custom-row').classList.toggle('hidden', dirtPrefs.range !== 'custom');
+  el('dirt-from').value = dirtPrefs.customFrom || '';
+  el('dirt-to').value = dirtPrefs.customTo || '';
+  if (!dirtMap) dirtBuildMap();
+  requestAnimationFrame(() => dirtMap.invalidateSize());
+  dirtRender();
+  dirtStartLocation();
+}
+
+function dirtBuildMap() {
+  dirtMap = L.map('dirt-map', { zoomControl: false }).setView(SPRAY.CENTER, SPRAY.ZOOM);
+  dirtMap.createPane('labels');
+  dirtMap.getPane('labels').style.zIndex = 450;
+  dirtMap.getPane('labels').style.pointerEvents = 'none';
+  const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    { maxZoom: 21, maxNativeZoom: 19, attribution: 'Imagery &copy; Esri' }).addTo(dirtMap);
+  const streets = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    { maxZoom: 21, maxNativeZoom: 19, attribution: '&copy; OpenStreetMap contributors' });
+  const reference = L.layerGroup([
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 21, maxNativeZoom: 19, pane: 'labels' }),
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+      { maxZoom: 21, maxNativeZoom: 19, pane: 'labels' }),
+  ]).addTo(dirtMap);
+  L.control.layers({ 'Satellite': satellite, 'Street Map': streets }, { 'Roads & Places': reference }, { position: 'topright' }).addTo(dirtMap);
+  if (!L.Browser.mobile) L.control.zoom({ position: 'topright' }).addTo(dirtMap);
+  dirtLayer = L.featureGroup().addTo(dirtMap);
+  dirtDraftLayer = L.featureGroup().addTo(dirtMap);
+  dirtMap.on('click', e => {
+    if (dirtDraw.mode === 'outline') { dirtDraw.pts.push(e.latlng); dirtUpdateDraft(); }
+    else if (dirtDraw.mode === 'point') { dirtDraw.pts = [e.latlng]; dirtUpdateDraft(); }
+  });
+}
+
+function dirtRender() {
+  if (!dirtLayer) return;
+  dirtLayer.clearLayers();
+  const shown = dirtAllRows().filter(dirtInRange);
+  // Repaired underneath, open on top
+  shown.sort((a, b) => (dirtIsOpen(a) - dirtIsOpen(b)));
+  for (const r of shown) {
+    const g = dirtGeom(r);
+    if (!g) continue;
+    const c = dirtColor(r);
+    const layer = g.type === 'Point'
+      ? L.circleMarker([g.coordinates[1], g.coordinates[0]], {
+          radius: r.severity === 'Urgent' ? 11 : 9, color: '#FFFFFF', weight: 2, fillColor: c, fillOpacity: 1,
+          dashArray: r._pending ? '3 3' : null })
+      : L.geoJSON(g, { style: () => ({ color: c, weight: 3, fillColor: c, fillOpacity: .3, dashArray: r._pending ? '6 5' : null }) });
+    layer.on('click', e => {
+      if (dirtDraw.mode) return;
+      L.DomEvent.stopPropagation(e);
+      dirtOpenEntrySheet(r);
+    });
+    dirtLayer.addLayer(layer);
+  }
+  const open = shown.filter(dirtIsOpen).length, done = shown.length - open;
+  el('dirt-key').innerHTML = `<span><i style="background:${DIRT.OPEN_COLOR}"></i>${open} open</span>
+    <span><i style="background:${DIRT.DONE_COLOR}"></i>${done} repaired</span>`;
+}
+
+// Current location: followed while the map is open; the map centres on the
+// first fix. Stopped when you leave the map (battery).
+function dirtShowLocation(pos) {
+  const ll = L.latLng(pos.coords.latitude, pos.coords.longitude);
+  if (!dirtLoc.marker) {
+    dirtLoc.circle = L.circle(ll, { radius: pos.coords.accuracy, color: '#2A8CFF', weight: 1, fillOpacity: .12, interactive: false }).addTo(dirtMap);
+    dirtLoc.marker = L.circleMarker(ll, { radius: 8, color: '#FFFFFF', weight: 3, fillColor: '#2A8CFF', fillOpacity: 1, interactive: false }).addTo(dirtMap);
+  } else {
+    dirtLoc.marker.setLatLng(ll); dirtLoc.circle.setLatLng(ll).setRadius(pos.coords.accuracy);
+  }
+  return ll;
+}
+function dirtStartLocation() {
+  if (!navigator.geolocation || dirtLoc.watch !== null) return;
+  el('dirt-locate-btn').classList.add('active');
+  dirtLoc.watch = navigator.geolocation.watchPosition(pos => {
+    const ll = dirtShowLocation(pos);
+    if (!dirtLoc.centred) { dirtMap.setView(ll, Math.max(dirtMap.getZoom(), 17)); dirtLoc.centred = true; }
+  }, err => {
+    dirtStopLocation();
+    if (err && err.code === 1) showToast('Location is blocked. Allow it in your browser settings.', 'error');
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+}
+function dirtStopLocation() {
+  if (dirtLoc.watch !== null) navigator.geolocation.clearWatch(dirtLoc.watch);
+  dirtLoc.watch = null;
+  el('dirt-locate-btn')?.classList.remove('active');
+}
+
+// ── drawing ──
+const DIRT_HINTS = {
+  outline: 'Tap around the edge of the area. Tap the first point to finish.',
+  point:   'Tap the spot on the map, or use My Spot.',
+};
+function dirtStartDraw(mode) {
+  if (dirtDraw.mode) dirtCancelDraw();
+  dirtCloseSheets();
+  Object.assign(dirtDraw, { mode, pts: [] });
+  el('dirt-wrap').classList.add('drawing');
+  el('dirt-drawbar').classList.remove('hidden');
+  el('dirt-undo-btn').classList.toggle('hidden', mode !== 'outline');
+  el('dirt-gps-btn').classList.toggle('hidden', mode !== 'point');
+  dirtMap.doubleClickZoom.disable();
+  dirtUpdateDraft();
+}
+function dirtEndDraw() {
+  Object.assign(dirtDraw, { mode: null, pts: [] });
+  el('dirt-wrap').classList.remove('drawing');
+  el('dirt-drawbar').classList.add('hidden');
+  dirtMap?.doubleClickZoom.enable();
+}
+function dirtCancelDraw() { dirtEndDraw(); dirtDraftLayer?.clearLayers(); dirtDraftGeom = null; }
+
+function dirtDraftGeometry() {
+  const pts = dirtDraw.pts;
+  if (dirtDraw.mode === 'point') return pts.length ? { type: 'Point', coordinates: [pts[0].lng, pts[0].lat] } : null;
+  if (pts.length < 3) return null;
+  const ring = pts.map(p => [p.lng, p.lat]);
+  ring.push(ring[0]);
+  return { type: 'Polygon', coordinates: [ring] };
+}
+function dirtUpdateDraft() {
+  dirtDraftLayer.clearLayers();
+  const pts = dirtDraw.pts, geom = dirtDraftGeometry();
+  const draft = { color: '#FFFFFF', weight: 2, dashArray: '6 5', fillColor: '#FFFFFF', fillOpacity: .3, interactive: false };
+  if (dirtDraw.mode === 'outline') {
+    if (geom) dirtDraftLayer.addLayer(L.geoJSON(geom, { style: () => draft, interactive: false }));
+    else if (pts.length === 2) dirtDraftLayer.addLayer(L.polyline(pts, draft));
+    pts.forEach((p, i) => {
+      const closer = i === 0 && pts.length >= 3;
+      const m = L.circleMarker(p, { radius: closer ? 11 : 6, color: '#FFFFFF', weight: 2, fillColor: '#2196f3', fillOpacity: 1,
+                                    bubblingMouseEvents: !closer, interactive: closer });
+      if (closer) m.on('click', dirtFinishDraw);
+      dirtDraftLayer.addLayer(m);
+    });
+  } else if (geom) {
+    dirtDraftLayer.addLayer(L.circleMarker(pts[0], { radius: 10, color: '#FFFFFF', weight: 3, fillColor: '#2196f3', fillOpacity: 1, interactive: false }));
+  }
+  el('dirt-finish-btn').disabled = !geom;
+  el('dirt-undo-btn').disabled = !pts.length;
+  el('dirt-redo-btn').disabled = !pts.length;
+  el('dirt-draw-hint').textContent = geom
+    ? (dirtDraw.mode === 'point' ? 'Spot marked. Tap elsewhere to move it, or add details.' : 'Keep adding points, or add details.')
+    : DIRT_HINTS[dirtDraw.mode] || '';
+}
+function dirtFinishDraw() {
+  const geom = dirtDraftGeometry();
+  if (!geom) return;
+  dirtEndDraw();
+  dirtDraftGeom = geom;
+  dirtDraftLayer.clearLayers();
+  if (geom.type === 'Point') {
+    dirtDraftLayer.addLayer(L.circleMarker([geom.coordinates[1], geom.coordinates[0]],
+      { radius: 10, color: '#FFFFFF', weight: 3, fillColor: '#2196f3', fillOpacity: 1, interactive: false }));
+  } else {
+    dirtDraftLayer.addLayer(L.geoJSON(geom, { style: () => ({ color: '#FFFFFF', weight: 2, dashArray: '6 5', fillColor: '#FFFFFF', fillOpacity: .3 }), interactive: false }));
+  }
+  dirtOpenForm(geom);
+}
+
+// ── sheets ──
+function dirtCloseSheets() {
+  ['dirt-form-sheet', 'dirt-view-sheet', 'dirt-history-sheet'].forEach(id => el(id)?.classList.add('hidden'));
+}
+function dirtOpenSheet(id) {
+  dirtCloseSheets();
+  el(id).classList.remove('hidden');
+  el(id).scrollTop = 0;
+}
+
+// New entry form. Date, time and Reported By fill in; Washout and Medium are
+// the defaults. Validation: a pool is required (the list is sorted by pool).
+function dirtOpenForm(geom) {
+  const now = new Date();
+  el('dirt-f-date').value = sprayDateInput(now);
+  el('dirt-f-time').value = sprayTimeInput(now);
+  el('dirt-f-by').value = currentUser?.full_name || currentUser?.username || '';
+  el('dirt-f-severity').innerHTML = DIRT.SEVERITIES.map(s => `<option${s === 'Medium' ? ' selected' : ''}>${s}</option>`).join('');
+  el('dirt-f-type').innerHTML = DIRT.TYPES.map(t => `<option${t === 'Washout' ? ' selected' : ''}>${escHtml(t)}</option>`).join('');
+  el('dirt-f-pool').innerHTML = '<option value="">Select pool…</option>' + DIRT.POOLS.map(p => `<option value="${p}">Pool ${p}</option>`).join('');
+  el('dirt-f-desc').value = '';
+  el('dirt-form-kind').textContent = geom.type === 'Point' ? 'Point' : 'Outline';
+  el('dirt-form-error').classList.add('hidden');
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtRenderFormPhotos();
+  dirtOpenSheet('dirt-form-sheet');
+}
+function dirtRenderFormPhotos() {
+  el('dirt-f-photos').innerHTML = dirtFormPhotos.map((p, i) =>
+    `<div class="dirt-thumb"><img src="${p.url}" alt=""><button type="button" class="dirt-thumb-rm" data-rm="${i}" aria-label="Remove photo">×</button></div>`).join('');
+}
+
+// Hidden file inputs: camera (capture) and library/files. Each call returns the
+// picked files through a one-off callback.
+const dirtCameraInput = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', style: 'display:none' });
+dirtCameraInput.setAttribute('capture', 'environment');
+const dirtLibraryInput = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', multiple: true, style: 'display:none' });
+document.body.append(dirtCameraInput, dirtLibraryInput);
+let _dirtPickCb = null;
+function dirtPickPhotos(source, cb) {
+  _dirtPickCb = cb;
+  (source === 'camera' ? dirtCameraInput : dirtLibraryInput).click();
+}
+[dirtCameraInput, dirtLibraryInput].forEach(inp => inp.addEventListener('change', async () => {
+  const files = [...inp.files];
+  inp.value = '';
+  if (!files.length || !_dirtPickCb) return;
+  const cb = _dirtPickCb;
+  const shrunk = await Promise.all(files.map(dirtShrinkPhoto));
+  cb(shrunk.map(s => ({ ...s, url: URL.createObjectURL(s.blob) })));
+}));
+
+async function dirtSaveNew(e) {
+  e.preventDefault();
+  const err = el('dirt-form-error');
+  err.classList.add('hidden');
+  const pool = el('dirt-f-pool').value;
+  if (!pool) { err.textContent = 'Choose the pool.'; err.classList.remove('hidden'); el('dirt-f-pool').focus(); return; }
+  if (!dirtDraftGeom) return;
+  const item = {
+    key: dirtUuid(), kind: 'create', owner: currentUser?.username, queued_at: new Date().toISOString(),
+    payload: {
+      client_id: null,
+      reported_date: el('dirt-f-date').value || sprayDateInput(new Date()),
+      reported_time: el('dirt-f-time').value || sprayTimeInput(new Date()),
+      reported_by: el('dirt-f-by').value.trim(),
+      severity: el('dirt-f-severity').value,
+      work_type: el('dirt-f-type').value,
+      pool: Number(pool),
+      description: el('dirt-f-desc').value.trim(),
+      geometry: dirtDraftGeom,
+    },
+    photos: dirtFormPhotos.map(p => ({ blob: p.blob, name: p.name, done: false })),
+  };
+  item.payload.client_id = item.key;
+  try {
+    await dirtPendingPut(item);
+  } catch {
+    err.textContent = 'This phone could not save the entry. Try again.';
+    err.classList.remove('hidden');
+    return;
+  }
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtDraftGeom = null;
+  dirtDraftLayer.clearLayers();
+  dirtCloseSheets();
+  dirtPending = await dirtPendingAll();
+  dirtRefresh();
+  showToast(navigator.onLine ? 'Saved' : 'Saved on this phone — it will upload when you have signal', 'success');
+  dirtSync();
+}
+
+function dirtDiscardNew() {
+  if ((el('dirt-f-desc').value.trim() || dirtFormPhotos.length) && !confirm('Discard this entry?')) return;
+  dirtFormPhotos.forEach(p => URL.revokeObjectURL(p.url));
+  dirtFormPhotos = [];
+  dirtDraftGeom = null;
+  dirtDraftLayer.clearLayers();
+  dirtCloseSheets();
+}
+
+// ── one entry: details, photos, repair (used by the map sheet and the list) ──
+function dirtDetailsHtml(r, { forList = false } = {}) {
+  const photos = (r.photos || []);
+  const before = photos.filter(p => p.kind !== 'after_photo');
+  const after = photos.filter(p => p.kind === 'after_photo');
+  const thumbs = list => `<div class="dirt-thumbs">${list.map(p =>
+    `<button type="button" class="dirt-thumb" data-photo-url="${escHtml(dirtPhotoUrl(p))}" data-photo-name="${escHtml(p.name || '')}"><img src="${escHtml(dirtPhotoUrl(p))}" loading="lazy" alt=""></button>`).join('')}</div>`;
+  const canEdit = forList && !r._pending && dirtCanEdit(r);
+  const sel = (cls, opts, cur) => `<select class="ctrl-select ${cls}">${opts.map(o =>
+    `<option value="${escHtml(String(o.v))}"${String(o.v) === String(cur) ? ' selected' : ''}>${escHtml(o.t)}</option>`).join('')}</select>`;
+  const typeOpts = [...DIRT.TYPES, ...(r.work_type && !DIRT.TYPES.includes(r.work_type) ? [r.work_type] : [])].map(t => ({ v: t, t }));
+  const status = dirtIsOpen(r)
+    ? `<span class="dirt-status open">Open</span>`
+    : `<span class="dirt-status done">Repaired${r.resolved_date ? ' ' + escHtml(dirtFmtDate(r.resolved_date)) : ''}${r.resolved_by_name || r.resolved_by ? ' by ' + escHtml(r.resolved_by_name || r.resolved_by) : ''}</span>`;
+  return `
+    <div class="dirt-detail-grid">
+      <div><span>Reported</span>${escHtml(dirtFmtDate(r.reported_date))}${r.reported_time ? ' · ' + escHtml(r.reported_time) : ''}</div>
+      <div><span>Reported By</span>${escHtml(r.reported_by || r.entered_by_name || r.entered_by || '—')}</div>
+      <div><span>Severity</span>${canEdit ? sel('dirt-e-severity', DIRT.SEVERITIES.map(s => ({ v: s, t: s })), r.severity || 'Medium') : escHtml(r.severity || '—')}</div>
+      <div><span>Work Type</span>${canEdit ? sel('dirt-e-type', typeOpts, r.work_type || '') : escHtml(r.work_type || '—')}</div>
+      <div><span>Pool</span>${canEdit ? sel('dirt-e-pool', DIRT.POOLS.map(p => ({ v: p, t: `Pool ${p}` })), r.pool) : escHtml(r.pool ? `Pool ${r.pool}` : '—')}</div>
+      <div><span>Status</span>${status}</div>
+    </div>
+    <div class="form-group">
+      <label>Description</label>
+      ${canEdit ? `<textarea class="ctrl-textarea dirt-e-desc" rows="2">${escHtml(r.description || '')}</textarea>`
+                : `<div class="dirt-desc">${escHtml(r.description || '—')}</div>`}
+    </div>
+    ${r.location_notes ? `<div class="form-group"><label>Location Notes</label><div class="dirt-desc">${escHtml(r.location_notes)}</div></div>` : ''}
+    ${before.length ? `<div class="form-group"><label>Photos</label>${thumbs(before)}</div>` : ''}
+    ${r._localPhotos ? `<div class="spray-hint">${r._localPhotos} photo${r._localPhotos === 1 ? '' : 's'} waiting to upload</div>` : ''}
+    ${!dirtIsOpen(r) ? `<div class="form-group"><label>Repair Notes</label><div class="dirt-desc">${escHtml(r.resolution_notes || '—')}</div>
+      ${after.length ? thumbs(after) : ''}</div>` : ''}
+    ${r._pending ? `<div class="spray-hint">${r._error ? `Couldn't upload: ${escHtml(r._error)}` : 'Waiting to upload'}</div>` : ''}
+    ${r._pendingRepair ? '<div class="spray-hint">Repair waiting to upload</div>' : ''}
+    ${forList && !r._pending ? `<div class="form-group"><label>Assigned To</label>
+      <select class="ctrl-select dirt-e-assigned">${assigneeSelectOptions(r.assigned_to || '')}</select></div>` : ''}
+    <div class="dirt-repair-area"></div>`;
+}
+
+function dirtActionsHtml(r, { forList = false } = {}) {
+  const btns = [];
+  if (forList && dirtGeom(r)) btns.push(`<button type="button" class="btn btn-secondary btn-sm dirt-a-map">${icon('map-pin')} Map</button>`);
+  if (!r._pending && dirtIsOpen(r)) btns.push('<button type="button" class="btn btn-save btn-sm dirt-a-repair">Mark Repaired</button>');
+  if (!r._pending && !dirtIsOpen(r) && !r._pendingRepair && (r.resolved_by === currentUser?.username || isSupervisorLevel(currentUser?.role))) {
+    btns.push('<button type="button" class="btn btn-secondary btn-sm dirt-a-reopen">Reopen</button>');
+  }
+  if (forList && !r._pending && dirtCanEdit(r)) btns.push('<button type="button" class="btn btn-save btn-sm dirt-a-save">Save Changes</button>');
+  if (r._pending || (forList && dirtCanEdit(r))) btns.push('<button type="button" class="btn btn-danger btn-sm dirt-a-delete">Delete</button>');
+  return `<div class="dirt-actions">${btns.join('')}</div>`;
+}
+
+// Mark Repaired: optional note and optional after photo(s). Saved on the phone
+// first like a new entry, then sent.
+function dirtOpenRepair(container, r) {
+  const area = container.querySelector('.dirt-repair-area');
+  let photos = [];
+  area.innerHTML = `<div class="dirt-repair-box">
+      <div class="form-group">
+        <label>Repair Notes</label>
+        <textarea class="ctrl-textarea dirt-r-notes" rows="2" placeholder="What was done (optional)"></textarea>
+      </div>
+      <div class="form-group">
+        <label>After Photo (optional)</label>
+        <div class="dirt-photo-btns">
+          <button type="button" class="btn btn-secondary btn-sm" data-r-photo="camera">Take Photo</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-r-photo="library">Choose Photo</button>
+        </div>
+        <div class="dirt-thumbs dirt-r-thumbs"></div>
+      </div>
+      <div class="spray-sheet-actions">
+        <button type="button" class="btn btn-secondary dirt-r-cancel">Cancel</button>
+        <button type="button" class="btn btn-save dirt-r-save">Save Repair</button>
+      </div>
+    </div>`;
+  container.querySelector('.dirt-actions')?.classList.add('hidden');
+  const thumbs = () => {
+    area.querySelector('.dirt-r-thumbs').innerHTML = photos.map((p, i) =>
+      `<div class="dirt-thumb"><img src="${p.url}" alt=""><button type="button" class="dirt-thumb-rm" data-rm="${i}" aria-label="Remove photo">×</button></div>`).join('');
+  };
+  area.onclick = ev => {
+    const src = ev.target.closest('[data-r-photo]');
+    if (src) { dirtPickPhotos(src.dataset.rPhoto, added => { photos.push(...added); thumbs(); }); return; }
+    const rm = ev.target.closest('.dirt-thumb-rm');
+    if (rm) { URL.revokeObjectURL(photos[+rm.dataset.rm].url); photos.splice(+rm.dataset.rm, 1); thumbs(); return; }
+    if (ev.target.closest('.dirt-r-cancel')) {
+      photos.forEach(p => URL.revokeObjectURL(p.url));
+      area.innerHTML = '';
+      container.querySelector('.dirt-actions')?.classList.remove('hidden');
+      return;
+    }
+    if (ev.target.closest('.dirt-r-save')) {
+      const item = {
+        key: `repair:${r.issue_id}`, kind: 'repair', owner: currentUser?.username, issue_id: r.issue_id,
+        notes: area.querySelector('.dirt-r-notes').value.trim(), date: sprayDateInput(new Date()),
+        pool: r.pool, queued_at: new Date().toISOString(),
+        photos: photos.map(p => ({ blob: p.blob, name: p.name, done: false })),
+      };
+      dirtPendingPut(item).then(async () => {
+        photos.forEach(p => URL.revokeObjectURL(p.url));
+        dirtPending = await dirtPendingAll();
+        showToast(navigator.onLine ? 'Marked repaired' : 'Repair saved on this phone — it will upload when you have signal', 'success');
+        dirtCloseSheets();
+        dirtRefresh();
+        dirtSync();
+      }).catch(() => showToast('This phone could not save the repair. Try again.', 'error'));
+    }
+  };
+}
+
+// Actions on an entry's details (map sheet or list item). Returns true if handled.
+async function dirtHandleAction(ev, container, r) {
+  const t = ev.target;
+  const photo = t.closest('[data-photo-url]');
+  if (photo) { openAttachmentPreview(photo.dataset.photoUrl, photo.dataset.photoName, false); return true; }
+  if (t.closest('.dirt-a-map')) { dirtShowOnMap(r); return true; }
+  if (t.closest('.dirt-a-repair')) { dirtOpenRepair(container, r); return true; }
+  if (t.closest('.dirt-a-reopen')) {
+    if (!confirm('Reopen this entry? It will show as not repaired.')) return true;
+    try { await api('POST', `/api/dirt-work/${r.issue_id}/reopen`, {}); showToast('Reopened'); dirtCloseSheets(); await dirtLoad(); refreshMaintenanceBadges(); }
+    catch (err) { showToast(err.message, 'error'); }
+    return true;
+  }
+  if (t.closest('.dirt-a-save')) {
+    const btn = t.closest('.dirt-a-save');
+    const restore = beginSave(btn);
+    try {
+      await api('PATCH', `/api/dirt-work/${r.issue_id}`, {
+        severity: container.querySelector('.dirt-e-severity').value,
+        work_type: container.querySelector('.dirt-e-type').value,
+        pool: Number(container.querySelector('.dirt-e-pool').value),
+        description: container.querySelector('.dirt-e-desc').value,
+        assigned_to: container.querySelector('.dirt-e-assigned').value || null,
+      });
+      showToast('Changes saved');
+      await dirtLoad();
+    } catch (err) { showToast(err.message, 'error'); restore(); }
+    return true;
+  }
+  if (t.closest('.dirt-a-delete')) {
+    if (!confirm(`Delete this entry (${dirtTitle(r)})? Its photos are deleted too.`)) return true;
+    try {
+      if (r._pending) await dirtPendingDel(r._key);
+      else await api('DELETE', `/api/dirt-work/${r.issue_id}`);
+      showToast('Deleted');
+      dirtCloseSheets();
+      await dirtLoad();
+      refreshMaintenanceBadges();
+    } catch (err) { showToast(err.message, 'error'); }
+    return true;
+  }
+  return false;
+}
+
+function dirtOpenEntrySheet(r) {
+  el('dirt-view-title').textContent = dirtTitle(r);
+  const body = el('dirt-view-body');
+  body.innerHTML = dirtDetailsHtml(r) + dirtActionsHtml(r);
+  body.onclick = ev => { dirtHandleAction(ev, body, r); };
+  dirtOpenSheet('dirt-view-sheet');
+}
+
+function dirtZoomTo(r) {
+  const g = dirtGeom(r);
+  if (!g || !dirtMap) return;
+  const h = el('dirt-wrap').clientHeight;
+  if (g.type === 'Point') {
+    dirtMap.setView([g.coordinates[1], g.coordinates[0]], Math.max(dirtMap.getZoom(), 17));
+    dirtMap.panBy([0, Math.round(h * .25)]);
+  } else {
+    dirtMap.fitBounds(L.geoJSON(g).getBounds(), { paddingTopLeft: [24, 24], paddingBottomRight: [24, Math.round(h * .6)], maxZoom: 18 });
+  }
+}
+
+// Map popup with just this entry (from the list).
+function dirtShowOnMap(r) {
+  const c = dirtCentre(r);
+  if (!c) return showToast('No location for this entry.', 'error');
+  openLocationModal(c.lat, c.lon, dirtTitle(r), { geometry: dirtGeom(r), color: dirtColor(r) });
+}
+
+// ── history ──
+function dirtRenderHistory() {
+  const list = dirtAllRows().filter(dirtInRange)
+    .sort((a, b) => `${b.reported_date}T${b.reported_time || ''}`.localeCompare(`${a.reported_date}T${a.reported_time || ''}`));
+  const open = list.filter(dirtIsOpen).length;
+  el('dirt-history-summary').textContent = list.length ? `${list.length} entr${list.length === 1 ? 'y' : 'ies'}, ${open} open` : '';
+  const ul = el('dirt-history-list');
+  if (!list.length) { ul.innerHTML = '<li class="placeholder-msg">No dirt work found.</li>'; return; }
+  ul.innerHTML = '';
+  list.forEach(r => {
+    const li = document.createElement('li');
+    li.innerHTML = `<button type="button">
+      <span class="dirt-h-dot" style="background:${dirtColor(r)}"></span>
+      <span class="dirt-h-main">
+        <span class="dirt-h-title"><b>${escHtml(dirtFmtDate(r.reported_date))}</b> · Pool ${escHtml(String(r.pool || '?'))} · ${escHtml(r.work_type || '')}${r.severity ? ` · ${escHtml(r.severity)}` : ''}${r._pending ? ' · waiting to upload' : ''}</span>
+        <span class="dirt-h-desc">${escHtml(r.description || 'No description')}</span>
+      </span>
+    </button>`;
+    li.querySelector('button').addEventListener('click', () => { dirtZoomTo(r); dirtOpenEntrySheet(r); });
+    ul.appendChild(li);
+  });
+}
+
+// ── list ──
+function dirtRenderList() {
+  const body = el('dirt-list-body');
+  el('dirt-list-filter').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.show === dirtPrefs.listShow));
+  const all = dirtAllRows();
+  const show = dirtPrefs.listShow;
+  const rows = all.filter(r => show === 'all' || (show === 'open' ? dirtIsOpen(r) : !dirtIsOpen(r)));
+  if (!rows.length) {
+    body.innerHTML = `<div class="placeholder-msg">No ${show === 'all' ? '' : show + ' '}dirt work found.</div>`;
+    return;
+  }
+  const byPool = new Map();
+  rows.forEach(r => {
+    const k = Number(r.pool) || 99;
+    if (!byPool.has(k)) byPool.set(k, []);
+    byPool.get(k).push(r);
+  });
+  const open = new Set([...body.querySelectorAll('.list-section:not(.collapsed)')].map(s => s.dataset.pool));
+  const expanded = new Set([...body.querySelectorAll('.list-item.expanded')].map(i => i.dataset.key));
+  body.innerHTML = '';
+  [...byPool.keys()].sort((a, b) => a - b).forEach(k => {
+    const items = byPool.get(k).sort((a, b) => (dirtIsOpen(b) - dirtIsOpen(a))
+      || `${b.reported_date}T${b.reported_time || ''}`.localeCompare(`${a.reported_date}T${a.reported_time || ''}`));
+    const openN = items.filter(dirtIsOpen).length;
+    const section = makeCollapsibleSection(`${k === 99 ? 'No Pool' : `Pool ${k}`}${openN ? ` · ${openN} open` : ''}`,
+      items.map(r => dirtListItem(r, expanded)));
+    section.dataset.pool = String(k);
+    if (open.has(String(k)) || (open.size === 0 && byPool.size === 1)) section.classList.remove('collapsed');
+    body.appendChild(section);
+  });
+}
+
+function dirtListItem(r, expanded) {
+  const key = r.issue_id ? `id:${r.issue_id}` : `p:${r._key}`;
+  const div = document.createElement('div');
+  div.className = 'list-item';
+  div.dataset.key = key;
+  const cls = dirtIsOpen(r) ? 'open' : 'done';
+  div.innerHTML = `
+    <div class="list-item-header">
+      <span class="status-dot dirt-dot ${cls}"></span>
+      <span class="list-item-name">${escHtml(r.work_type || 'Dirt Work')}${r.severity ? ` <span class="dirt-sev sev-${escHtml(r.severity.toLowerCase())}">${escHtml(r.severity)}</span>` : ''}</span>
+      <span class="status-badge dirt-badge ${cls}">${escHtml(dirtFmtDate(r.reported_date))}</span>
+      <span class="expand-chevron">&#9660;</span>
+    </div>
+    <div class="list-item-form" style="display:none">
+      ${dirtDetailsHtml(r, { forList: true })}
+      ${dirtActionsHtml(r, { forList: true })}
+    </div>`;
+  const form = div.querySelector('.list-item-form');
+  const toggle = open => { div.classList.toggle('expanded', open); form.style.display = open ? '' : 'none'; };
+  if (expanded.has(key)) toggle(true);
+  div.querySelector('.list-item-header').addEventListener('click', () => toggle(!div.classList.contains('expanded')));
+  form.addEventListener('click', ev => { dirtHandleAction(ev, form, r); });
+  // Assigned To saves on change for anyone (no Save Changes button needed).
+  form.querySelector('.dirt-e-assigned')?.addEventListener('change', async ev => {
+    if (dirtCanEdit(r)) return;   // their Save Changes button sends it
+    try { await api('PATCH', `/api/dirt-work/${r.issue_id}`, { assigned_to: ev.target.value || null }); showToast('Assigned'); r.assigned_to = ev.target.value || null; }
+    catch (err) { showToast(err.message, 'error'); }
+  });
+  return div;
+}
+
+// ── wiring (once) ──
+function dirtWire() {
+  dirtWired = true;
+  document.querySelectorAll('[data-dirt-view]').forEach(b => b.addEventListener('click', () => dirtOpenView(b.dataset.dirtView)));
+  document.querySelectorAll('[data-dirt-mode]').forEach(b => b.addEventListener('click', () => dirtStartDraw(b.dataset.dirtMode)));
+  el('dirt-undo-btn').addEventListener('click', () => { dirtDraw.pts.pop(); dirtUpdateDraft(); });
+  el('dirt-redo-btn').addEventListener('click', () => { dirtDraw.pts = []; dirtUpdateDraft(); });
+  el('dirt-cancel-draw-btn').addEventListener('click', dirtCancelDraw);
+  el('dirt-finish-btn').addEventListener('click', dirtFinishDraw);
+  el('dirt-gps-btn').addEventListener('click', () => {
+    if (!navigator.geolocation) return showToast('This device does not share its location.', 'error');
+    const btn = el('dirt-gps-btn');
+    btn.disabled = true; btn.textContent = 'Finding…';
+    navigator.geolocation.getCurrentPosition(pos => {
+      btn.disabled = false; btn.textContent = 'My Spot';
+      if (dirtDraw.mode !== 'point') return;
+      const ll = dirtShowLocation(pos);
+      dirtDraw.pts = [ll]; dirtUpdateDraft(); dirtMap.panTo(ll);
+      const ft = Math.round(pos.coords.accuracy * 3.28084);
+      if (ft > 30) showToast(`Spot marked. GPS is only accurate to about ${ft} ft here.`, 'warn');
+    }, () => {
+      btn.disabled = false; btn.textContent = 'My Spot';
+      showToast('Could not find your location.', 'error');
+    }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  });
+  el('dirt-locate-btn').addEventListener('click', () => {
+    if (dirtLoc.marker) dirtMap.setView(dirtLoc.marker.getLatLng(), Math.max(dirtMap.getZoom(), 17));
+    else { dirtLoc.centred = false; dirtStartLocation(); }
+  });
+  el('dirt-history-btn').addEventListener('click', () => { dirtRenderHistory(); dirtOpenSheet('dirt-history-sheet'); });
+  el('dirt-history-close').addEventListener('click', dirtCloseSheets);
+  el('dirt-view-close').addEventListener('click', dirtCloseSheets);
+  el('dirt-form').addEventListener('submit', dirtSaveNew);
+  el('dirt-discard-btn').addEventListener('click', dirtDiscardNew);
+  el('dirt-form-sheet').addEventListener('click', ev => {
+    const src = ev.target.closest('[data-dirt-photo]');
+    if (src) { dirtPickPhotos(src.dataset.dirtPhoto, added => { dirtFormPhotos.push(...added); dirtRenderFormPhotos(); }); return; }
+    const rm = ev.target.closest('.dirt-thumb-rm');
+    if (rm) { URL.revokeObjectURL(dirtFormPhotos[+rm.dataset.rm].url); dirtFormPhotos.splice(+rm.dataset.rm, 1); dirtRenderFormPhotos(); }
+  });
+  el('dirt-range').addEventListener('click', e => {
+    const b = e.target.closest('.seg-btn');
+    if (!b) return;
+    el('dirt-range').querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+    dirtPrefs.range = b.dataset.range;
+    el('dirt-custom-row').classList.toggle('hidden', dirtPrefs.range !== 'custom');
+    if (dirtPrefs.range === 'custom' && !dirtPrefs.customFrom && !dirtPrefs.customTo) {
+      const d = new Date(); el('dirt-to').value = dirtPrefs.customTo = sprayDateInput(d);
+      d.setDate(d.getDate() - 30); el('dirt-from').value = dirtPrefs.customFrom = sprayDateInput(d);
+    }
+    dirtSavePrefs(); dirtRender(); dirtRenderHistory();
+  });
+  ['dirt-from', 'dirt-to'].forEach(id => el(id).addEventListener('change', () => {
+    dirtPrefs.customFrom = el('dirt-from').value;
+    dirtPrefs.customTo = el('dirt-to').value;
+    dirtSavePrefs(); dirtRender(); dirtRenderHistory();
+  }));
+  el('dirt-list-filter').addEventListener('click', e => {
+    const b = e.target.closest('.seg-btn');
+    if (!b) return;
+    dirtPrefs.listShow = b.dataset.show;
+    dirtSavePrefs(); dirtRenderList();
+  });
+  // Chip: retry, including entries the server turned down before.
+  document.querySelectorAll('.dirt-sync-chip').forEach(chip => chip.addEventListener('click', async () => {
+    const failed = (await dirtPendingAll()).filter(p => p.error && p.owner === currentUser?.username);
+    for (const p of failed) { delete p.error; await dirtPendingPut(p); }
+    dirtSyncError = null;
+    dirtSync();
+  }));
+  window.addEventListener('online', dirtSync);
+  window.addEventListener('offline', dirtSyncChips);
+  setInterval(dirtSync, DIRT.SYNC_EVERY_MS);
+}
 
 // ── Issue Share / Report ──────────────────────────────────────────────────────
 
@@ -7649,6 +8399,9 @@ const SETTINGS_PANEL_NAMES = {
   bugreports:       'Bug Reports',
   usermgmt:         'User Management',
   chargecodes:      'Charge Code Settings',
+  'time-off':       'Time Off Settings',
+  summary:          'Summary Settings',
+  'scada-alarms':   'SCADA Alarms',
 };
 function openSettingsPanel(panelId) {
   el('settings-main').classList.add('hidden');
@@ -7666,6 +8419,9 @@ function openSettingsPanel(panelId) {
   if (panelId === 'gps-selector')   initGPSSelectorSettingsPanel();
   if (panelId === 'scada-roles')    initScadaRolesPanel();
   if (panelId === 'chargecodes')    initChargeCodesSettings();
+  if (panelId === 'time-off')       initTimeOffSettingsPanel();
+  if (panelId === 'summary')        initSummarySettingsPanel();
+  if (panelId === 'scada-alarms')   initScadaAlarmSettingsPanel();
   if (panelId === 'appinfo') {
     const ls = localStorage.getItem('watermark-last-sync');
     el('settings-last-sync').textContent = ls ? new Date(ls).toLocaleString() : 'Never';
@@ -8513,6 +9269,42 @@ el('rw-settings-save-btn').addEventListener('click', async () => {
     await api('PUT', '/api/settings/running-wells', { well_ids: checked, pool_extras });
     showToast('Running wells saved');
     loadDashboardStats();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    _save();
+  }
+});
+
+// ── Time Off Settings: who time-off request emails go to ─────────────────────
+async function initTimeOffSettingsPanel() {
+  const list = el('to-settings-list');
+  list.innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  try {
+    const { people } = await api('GET', '/api/settings/time-off');
+    if (!people.length) { list.innerHTML = '<div class="placeholder-msg">No supervisors or admins found.</div>'; return; }
+    list.innerHTML = people.map(u => {
+      const email = (u.email || '').trim();
+      return `<div class="rw-well-row to-person-row">
+        <label class="rw-well-label${email ? '' : ' to-no-email'}">
+          <input type="checkbox" class="to-person-cb" data-id="${u.user_id}" ${u.selected && email ? 'checked' : ''} ${email ? '' : 'disabled'}>
+          <span>${escHtml(u.full_name || u.username)}
+            <span class="to-person-meta">${escHtml(ROLE_LABELS[u.role] || u.role)} · ${email ? escHtml(email) : 'no email on account'}</span></span>
+        </label>
+      </div>`;
+    }).join('');
+  } catch (err) {
+    list.innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+el('to-settings-save-btn').addEventListener('click', async () => {
+  const user_ids = [...document.querySelectorAll('.to-person-cb:checked')].map(cb => Number(cb.dataset.id));
+  const _save = beginSave(el('to-settings-save-btn'));
+  try {
+    await api('PUT', '/api/settings/time-off', { user_ids });
+    _timeOffRecipients = null;   // the request form re-reads them
+    showToast(user_ids.length ? 'Time off recipients saved' : 'Saved — no one will be pre-filled on time off requests');
   } catch (err) {
     showToast(err.message, 'error');
   } finally {
@@ -9494,7 +10286,7 @@ const PM_TYPES = {
       { key: 'inspect_leaks', label: 'Inspect for Leaks' },
     ],
   },
-  wells:          { title: 'Wells PM',                stub: true },
+  wells:          { title: 'Wells PM',                customType: 'wells' },   // see WELL_PM
   annual_pp:      { title: 'Annual Pumping Plant PM', stub: true },
 };
 
@@ -9558,11 +10350,12 @@ async function initPMTypePanel(pmType) {
     }
     if (def.customType === 'siphon')       { buildSiphonBreakerPM(pmType, def, contentEl); return; }
     if (def.customType === 'air_compressor') { buildAirCompressorPM(pmType, def, contentEl); return; }
+    if (def.customType === 'wells')        { buildWellsPM(contentEl); return; }
     buildPMTypeStructure(pmType, def, contentEl);
   }
 
   if (!def.stub && !def.customType) await loadPMHistory(pmType, contentEl);
-  if (def.customType) await loadPMHistory(pmType, contentEl);
+  if (def.customType && def.customType !== 'wells') await loadPMHistory(pmType, contentEl);
 }
 
 function buildPMTypeStructure(pmType, def, contentEl) {
@@ -10010,6 +10803,418 @@ function collectChecklist(checklistEl, def, building) {
     }
   });
   return result;
+}
+
+// ── Wells PM (Procedure A-45 Well Site Electrical Maintenance) ────────────────
+// From the A-45 work order. One expandable row per operational well (same list
+// as Well Readings). Each "Initial" on the paper form is a checkbox; Labor and
+// Parts are left out. Semi-annual: green within WELL_PM.cycleDays of the last PM.
+const WELL_PM = {
+  title: 'Wells PM',
+  assignedTo: 'Electrical Controls',
+  task: 'A45-Well Electrical Maint',
+  woType: 'Preventative',
+  procedure: 'Procedure A-45 Well Site Electrical Maintenance',
+  cycleDays: 182,
+  steps: [
+    { key: 's1_pge_service', text: 'Inspect PG&E and electrical service to well - look for open fuses on primary fusing to transformers and check secondary feeder to well switchgear cabinet.',
+      warn: "NOTE: If you have not had training on identifying possible hazards associated with open primary fusing on 3 & 4 wire 3 phase systems, do not proceed until you have done so. Always refer to manufacturer's information of the equipment you are working on for specific maintenance instructions." },
+    { key: 's2_permission', warn: 'Do not start wells unless you have permission to do so from the Cross Valley Canal and Engineering and Ground Water Services. Starting the wells will generate costly PG&E demand charges.' },
+    { key: 's3_clean_exterior', text: 'Clean debris and dirt away from exterior of switchgear and operating compartments of cabinet.',
+      warn: 'Beware of wasp nests and snakes!', note: 'Carry wasp spray with a dielectric rating for the equipment you are servicing. Clean up any wasp spray if used.' },
+    { key: 's4_base_seal', text: 'Inspect seal around base of cabinet, check for rodent intrusion and re-seal as necessary.' },
+    { key: 's5_door_locks', text: 'Verify outside door and locking mechanisms are working properly. Look for water & dirt intrusion.' },
+    { key: 's6_lockout', text: 'Open and lockout 480 volt main breaker to well service cabinet - verify operating mechanism is working properly.' },
+    { key: 's7_verify_dead', text: 'Wearing proper Personal Protective Equipment (PPE) and using a voltmeter, verify that the main circuit breaker is open and that there is no voltage present in the cabinet.' },
+    { key: 's8_interior', text: 'Inspect interior of cabinet and electrical equipment. Insure all guards and shields are in place.',
+      warn: 'NOTE: Some older well control cabinets may not have shields or guards on the utility or line side of the circuit breaker or disconnect device, stay clear of this area unless PG&E has disconnected their service to the cabinet. You must exercise caution and wear proper PPE while working in/on these older cabinets.' },
+    { key: 's9_damage', text: 'Inspect for physical damage, cracked insulation, broken leads, and general overall condition.' },
+    { key: 's10_vacuum', text: 'Vacuum and clean interior of control cabinet.' },
+    { key: 's11_torque', text: 'Using a torque wrench check all bolted and wire connections for proper torque. Refer to the chart for proper values for Grade 5 hardware.',
+      note: "Breaker and electrical apparatus manufacturer's torque values supersede the chart, such as lug, wire, and compression connections.",
+      table: { title: 'Torque, Grade 5 hardware', head: ['Bolt Diameter (in)', 'Torque (lb-ft)'],
+               rows: [['1/4', 6], ['5/16', 11], ['3/8', 20], ['7/16', 32], ['1/2', 48], ['9/16', 70], ['5/8', 96]] } },
+    { key: 's12_mech_starter', text: 'Mechanical Starter Maintenance:', subs: [
+      { key: 's12a_contactors', text: 'Inspect main, reduced voltage and shorting contactors. Clean surface rust from the armature (iron) contact points using a 1" paint scraper, clean small wire brush or suitable device. Be careful not to gouge surfaces and vacuum away loosened particles. This procedure is especially important for A.C. controlled starters - Cutler Hammer RVAT.' },
+      { key: 's12b_pitting', text: 'Inspect electrical contacts for excess pitting and overall condition.' },
+      { key: 's12c_reassemble', text: 'Re-assemble and verify proper operation by closing contactor by hand, check interlock linkages, set screws, and lock nuts.' },
+    ] },
+    { key: 's13_elec_starter', text: 'Electronic Starter Maintenance:', subs: [
+      { key: 's13a_surface', text: 'Under normal maintenance only surface cleaning is required.' },
+    ] },
+    { key: 's14_vacuum_contactor', text: 'Vacuum Contactor Maintenance: Toshiba', subs: [
+      { key: 's14a_manufacturer', text: "Beyond surface cleaning, refer to the manufacturer's information." },
+      { key: 's14b_backup_wrench', text: 'When servicing these units be careful to use a backup wrench when checking bolted connections. These contactor frames are extremely fragile and break easily.' },
+    ] },
+    { key: 's15_elec_tests', text: 'Electrical Tests:', subs: [
+      { key: 's15a_buss_ir', text: 'Perform insulation-resistance tests on each buss/phase section as well as phase to ground.',
+        note: 'Minimum resistance values should be 100 megohms at 1000 vdc for 600-volt rated equipment unless otherwise recommended by manufacturer.', megger: 'buss' },
+      { key: 's15b_motor_ir', text: 'Perform insulation-resistance on motor and feeder, minimum values should be 5 megohms at 1000 vdc at 1 minute - corrected to 40 deg C unless otherwise recommended by manufacturer.', megger: 'motor' },
+    ] },
+    { key: 's16_motor', text: 'Motor inspection:', subs: [
+      { key: 's16a_conduit', text: 'Inspect all conduit and terminal box connections.' },
+      { key: 's16b_vents', text: 'Cooling air vents should be clean and free from debris.' },
+      { key: 's16c_bearing_oil', text: 'Check bearing oil indicators for proper level, note any leaks.' },
+    ], after: 'Note: If line connections on the main disconnect need to be inspected / adjusted, a service disconnection will have to be scheduled with PG&E.' },
+    { key: 's17_completed', text: 'Completed in accordance with A-4 (date and time above).' },
+  ],
+  // Insulation-resistance readings (megohms). Buss: minimum 100 MΩ as read.
+  // Motor & feeder: minimum 5 MΩ after correcting to 40 °C with the multiplier.
+  megger: {
+    buss:  { label: 'Buss / phase sections (MΩ @ 1000 vdc)', min: 100, fields: [
+      ['buss_ab', 'A–B'], ['buss_bc', 'B–C'], ['buss_ca', 'C–A'],
+      ['buss_ag', 'A–G'], ['buss_bg', 'B–G'], ['buss_cg', 'C–G']] },
+    motor: { label: 'Motor & feeder to ground (MΩ @ 1000 vdc, 1 min)', min: 5, corrected: true, fields: [
+      ['motor_ag', 'A–G'], ['motor_bg', 'B–G'], ['motor_cg', 'C–G']] },
+  },
+  // Insulation Resistance Correction Factors (40 °C): [°F, multiplier]
+  correction: [[32, 0.16], [41, 0.20], [50, 0.25], [59, 0.31], [68, 0.40],
+               [77, 0.50], [86, 0.63], [95, 0.79], [104, 1.00]],
+};
+
+// Multiplier for a winding temperature (°F), straight-line between the table's
+// rows; held at the first / last row outside 32–104 °F.
+function wellPMMultiplier(tempF) {
+  const t = WELL_PM.correction;
+  if (tempF == null || !Number.isFinite(tempF)) return null;
+  if (tempF <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) {
+    if (tempF <= t[i][0]) {
+      const [f0, m0] = t[i - 1], [f1, m1] = t[i];
+      return m0 + (m1 - m0) * (tempF - f0) / (f1 - f0);
+    }
+  }
+  return t[t.length - 1][1];
+}
+
+function wellPMShortDate(iso) {
+  if (!iso) return '';
+  const sameYear = String(iso).slice(0, 4) === todayISO().slice(0, 4);
+  return localDateStr(iso, sameYear ? { month: 'short', day: 'numeric' }
+                                    : { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function wellPMTableHtml(tbl) {
+  return `<details class="wpm-ref"><summary>${escHtml(tbl.title)}</summary>
+    <table class="wpm-ref-table"><thead><tr>${tbl.head.map(h => `<th>${escHtml(h)}</th>`).join('')}</tr></thead>
+    <tbody>${tbl.rows.map(r => `<tr>${r.map(c => `<td>${escHtml(String(c))}</td>`).join('')}</tr>`).join('')}</tbody></table>
+  </details>`;
+}
+
+// Megger boxes for one group. prev: { field: { value, date } } from the server.
+// values: a saved record's readings (read-only view) — inputs are disabled then.
+function wellPMMeggerHtml(groupKey, prev = {}, values = null) {
+  const g = WELL_PM.megger[groupKey];
+  const boxes = g.fields.map(([k, label]) => {
+    const p = prev[k];
+    const v = values ? values[k] : null;
+    return `<div class="wpm-meg-box">
+      <label>${escHtml(label)}</label>
+      <input type="number" inputmode="decimal" step="any" min="0" class="ctrl-input wpm-meg-input"
+             data-meg="${k}" placeholder="MΩ" value="${v ?? ''}" ${values ? 'disabled' : ''}>
+      <div class="wpm-meg-prev">${p ? `Prev ${escHtml(String(p.value))} · ${escHtml(wellPMShortDate(p.date))}` : (values ? '' : 'No previous')}</div>
+      ${g.corrected ? `<div class="wpm-meg-corr" data-corr="${k}"></div>` : ''}
+    </div>`;
+  }).join('');
+  let temp = '';
+  if (g.corrected) {
+    const p = prev.temp_f;
+    const v = values ? values.temp_f : null;
+    temp = `<div class="wpm-meg-box wpm-meg-temp">
+      <label>Temp °F</label>
+      <input type="number" inputmode="decimal" step="any" class="ctrl-input wpm-meg-input"
+             data-meg="temp_f" placeholder="°F" value="${v ?? ''}" ${values ? 'disabled' : ''}>
+      <div class="wpm-meg-prev">${p ? `Prev ${escHtml(String(p.value))} · ${escHtml(wellPMShortDate(p.date))}` : (values ? '' : 'No previous')}</div>
+      <div class="wpm-meg-corr" data-corr="mult"></div>
+    </div>`;
+  }
+  return `<div class="wpm-megger" data-meg-group="${groupKey}">
+    <div class="wpm-meg-title">${escHtml(g.label)}</div>
+    <div class="wpm-meg-grid">${boxes}${temp}</div>
+    <div class="wpm-meg-warn hidden"></div>
+  </div>`;
+}
+
+// The checklist itself. items: saved checks (view) or {} (new form).
+function wellPMChecklistHtml(prev = {}, rec = null) {
+  const items = rec?.items || {};
+  const dis = rec ? 'disabled' : '';
+  const box = (key, label) => `<label class="pm-check-row wpm-check">
+      <input type="checkbox" data-wpm="${key}" ${items[key] ? 'checked' : ''} ${dis}>
+      <span>${label}</span>
+    </label>`;
+  const body = s => [
+    s.text ? escHtml(s.text) : '',
+    s.warn ? `<strong>${escHtml(s.warn)}</strong>` : '',
+    s.note ? `<span class="wpm-note">${escHtml(s.note)}</span>` : '',
+  ].filter(Boolean).join(' ');
+  return `<div class="wpm-proc-title">${escHtml(WELL_PM.procedure)}</div>` +
+    WELL_PM.steps.map((s, i) => `<div class="pm-item wpm-step">
+      ${box(s.key, `<b>${i + 1})</b> ${body(s)}`)}
+      ${s.table ? wellPMTableHtml(s.table) : ''}
+      ${(s.subs || []).map(sub => `<div class="wpm-sub">
+        ${box(sub.key, body(sub))}
+        ${sub.megger ? wellPMMeggerHtml(sub.megger, prev, rec ? (rec.megger || {}) : null) : ''}
+      </div>`).join('')}
+      ${s.key === 's15_elec_tests' ? wellPMTableHtml({ title: 'Insulation Resistance Correction Factors (40 °C)',
+          head: ['Temperature °F', 'Multiplier'], rows: WELL_PM.correction.map(([f, m]) => [f, m.toFixed(2)]) }) : ''}
+      ${s.after ? `<div class="wpm-note wpm-after">${escHtml(s.after)}</div>` : ''}
+    </div>`).join('');
+}
+
+// Corrected motor values and below-minimum warnings, live as readings are typed.
+function wellPMUpdateMegger(root) {
+  const num = k => { const v = root.querySelector(`[data-meg="${k}"]`)?.value; return v === '' || v == null ? null : Number(v); };
+  const mult = wellPMMultiplier(num('temp_f'));
+  const multEl = root.querySelector('[data-corr="mult"]');
+  if (multEl) multEl.textContent = mult != null ? `× ${mult.toFixed(2)}` : '';
+  for (const [gk, g] of Object.entries(WELL_PM.megger)) {
+    const low = [];
+    for (const [k, label] of g.fields) {
+      const v = num(k);
+      let eff = v;
+      if (g.corrected) {
+        eff = v != null && mult != null ? v * mult : null;
+        const c = root.querySelector(`[data-corr="${k}"]`);
+        if (c) c.textContent = eff != null ? `@40°C ${eff.toFixed(1)}` : '';
+      }
+      if (eff != null && eff < g.min) low.push(label);
+    }
+    const w = root.querySelector(`[data-meg-group="${gk}"] .wpm-meg-warn`);
+    if (w) {
+      w.classList.toggle('hidden', !low.length);
+      w.textContent = low.length ? `Below ${g.min} MΩ${g.corrected ? ' (corrected)' : ''}: ${low.join(', ')}` : '';
+    }
+  }
+}
+
+function wellPMStatus(w) {
+  const done = w.days_since_pm != null && w.days_since_pm <= WELL_PM.cycleDays;
+  return { cls: done ? 'done' : 'due', badge: w.last_pm_date ? wellPMShortDate(w.last_pm_date) : 'No PM' };
+}
+
+async function buildWellsPM(contentEl) {
+  contentEl.innerHTML = `<h2 class="panel-heading">${escHtml(WELL_PM.title)}</h2>
+    <div class="wpm-list"><div class="placeholder-msg">Loading…</div></div>`;
+  const listEl = contentEl.querySelector('.wpm-list');
+  try {
+    const wells = await api('GET', '/api/pm-records/wells');
+    if (!wells.length) { listEl.innerHTML = '<div class="placeholder-msg">No wells found.</div>'; return; }
+    const byArea = {};
+    wells.forEach(w => { (byArea[w.area || 'Other'] ||= []).push(w); });
+    listEl.innerHTML = '';
+    Object.entries(byArea).forEach(([area, areaWells]) => {
+      const section = makeCollapsibleSection(escHtml(area), areaWells.map(createWellPMItem));
+      if (areaWells.some(w => w.gps_latitude && w.gps_longitude)) {
+        const hdr = section.querySelector('.list-section-header');
+        const mapBtn = document.createElement('button');
+        mapBtn.className = 'btn btn-secondary btn-sm';
+        mapBtn.style.cssText = 'margin-left:auto;margin-right:8px;padding:2px 10px;font-size:0.75rem;flex-shrink:0';
+        mapBtn.innerHTML = `${icon('map')} Map`;
+        mapBtn.addEventListener('click', e => { e.stopPropagation(); openSetMapModal(area, areaWells); });
+        hdr.insertBefore(mapBtn, hdr.querySelector('.section-chevron'));
+      }
+      listEl.appendChild(section);
+    });
+  } catch {
+    listEl.innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+function createWellPMItem(w) {
+  const div = document.createElement('div');
+  div.className = 'list-item';
+  const st = wellPMStatus(w);
+  const hasGPS = w.gps_latitude && w.gps_longitude;
+  div.innerHTML = `
+    <div class="list-item-header">
+      <span class="status-dot ${st.cls}"></span>
+      <span class="list-item-name">${escHtml(w.common_name)}</span>
+      <span class="status-badge ${st.cls}">${escHtml(st.badge)}</span>
+      <span class="expand-chevron">&#9660;</span>
+    </div>
+    <div class="list-item-form" style="display:none">
+      <div class="wpm-wo">
+        <div><span>Equipment No</span>${escHtml(w.common_name)}</div>
+        <div><span>Location</span>${escHtml(w.state_well_number || '—')}</div>
+        <div><span>Task</span>${escHtml(WELL_PM.task)}</div>
+        <div><span>WO Type</span>${escHtml(WELL_PM.woType)}</div>
+        <div><span>Assigned To</span>${escHtml(WELL_PM.assignedTo)}</div>
+      </div>
+      <div class="wpm-when">
+        <div class="form-group"><label>Date</label><input type="date" class="ctrl-input ctrl-input-sm wpm-date"></div>
+        <div class="form-group"><label>Time</label><input type="time" class="ctrl-input ctrl-input-sm wpm-time"></div>
+        <div class="form-group"><label>Operator</label><input type="text" class="ctrl-input wpm-op" maxlength="40"></div>
+        <div class="form-group">
+          <label>Closing Meter</label>
+          <input type="number" inputmode="decimal" step="any" class="ctrl-input wpm-meter" placeholder="Hour meter">
+          <div class="wpm-meg-prev wpm-meter-hint"></div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>WO Notes (previous)</label>
+        <div class="wpm-prev-notes"><div class="placeholder-msg">Loading…</div></div>
+      </div>
+      <div class="wpm-checklist"><div class="placeholder-msg">Loading…</div></div>
+      <div class="form-group" style="margin-top:10px">
+        <label>Notes</label>
+        <textarea class="ctrl-textarea wpm-notes" rows="3" placeholder="Comments for this PM…"></textarea>
+      </div>
+      <div class="lif-error error-msg hidden"></div>
+      <div class="lif-footer">
+        ${hasGPS ? `<button class="btn btn-secondary btn-sm wpm-map-btn">${icon('map-pin')} Map</button>` : ''}
+        <button class="btn btn-secondary btn-sm wpm-hist-btn">${icon('history')} History</button>
+        <button class="btn btn-save wpm-save-btn">Save PM</button>
+      </div>
+    </div>`;
+
+  const q = s => div.querySelector(s);
+  const formEl = q('.list-item-form');
+  let detail = null;   // { records, prev_megger, last_hour_reading } for this well
+
+  async function loadDetail() {
+    try {
+      detail = await api('GET', `/api/pm-records/wells/${w.well_id}`);
+    } catch {
+      q('.wpm-prev-notes').innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+      q('.wpm-checklist').innerHTML = wellPMChecklistHtml({});
+      wellPMUpdateMegger(q('.wpm-checklist'));
+      return;
+    }
+    const withNotes = detail.records.filter(r => r.notes);
+    q('.wpm-prev-notes').innerHTML = withNotes.length
+      ? withNotes.slice(0, 5).map(r => `<div class="wpm-prev-note">
+          <div class="wpm-prev-note-meta">${escHtml(wellPMShortDate(r.completed_date))} · ${escHtml(r.checklist?.operator || r.completed_by_name || '')}</div>
+          <div class="wpm-prev-note-text">${escHtml(r.notes)}</div></div>`).join('')
+      : '<div class="placeholder-msg">No previous notes found.</div>';
+    const hr = detail.last_hour_reading;
+    q('.wpm-meter-hint').textContent = hr ? `Last hour reading ${hr.hour_reading} · ${wellPMShortDate(hr.reading_date)}` : '';
+    // Keep anything already checked/typed if the panel was reloaded mid-entry.
+    if (!q('.wpm-checklist [data-wpm]')) {
+      q('.wpm-checklist').innerHTML = wellPMChecklistHtml(detail.prev_megger || {});
+      wellPMUpdateMegger(q('.wpm-checklist'));
+    }
+  }
+
+  q('.wpm-checklist').addEventListener('input', e => {
+    if (e.target.matches('[data-meg]')) wellPMUpdateMegger(q('.wpm-checklist'));
+  });
+
+  q('.list-item-header').addEventListener('click', () => {
+    const open = div.classList.toggle('expanded');
+    formEl.style.display = open ? '' : 'none';
+    if (!open) return;
+    // Date/time are when the well is opened; Operator defaults to the signed-in user.
+    q('.wpm-date').value = todayISO();
+    q('.wpm-time').value = nowHHMM();
+    if (!q('.wpm-op').value) q('.wpm-op').value = currentUser?.initials || currentUser?.username || '';
+    if (!detail) loadDetail();
+  });
+
+  q('.wpm-map-btn')?.addEventListener('click', e => {
+    e.stopPropagation();
+    openLocationModal(w.gps_latitude, w.gps_longitude, w.common_name);
+  });
+
+  q('.wpm-hist-btn').addEventListener('click', async e => {
+    e.stopPropagation();
+    if (!detail) await loadDetail();
+    openWellPMHistory(w, detail?.records || []);
+  });
+
+  // Validation: at least one step checked or a note (mirrored by the server).
+  q('.wpm-save-btn').addEventListener('click', async e => {
+    e.stopPropagation();
+    const errEl = q('.lif-error');
+    errEl.classList.add('hidden');
+    const items = {};
+    div.querySelectorAll('[data-wpm]').forEach(cb => { items[cb.dataset.wpm] = cb.checked; });
+    const megger = {};
+    div.querySelectorAll('[data-meg]').forEach(inp => { if (inp.value !== '') megger[inp.dataset.meg] = Number(inp.value); });
+    const notes = q('.wpm-notes').value.trim();
+    if (!Object.values(items).some(Boolean) && !notes) {
+      errEl.textContent = 'Check at least one step or enter a note.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const body = {
+      well_id: w.well_id,
+      completed_date: q('.wpm-date').value,
+      completed_time: q('.wpm-time').value,
+      operator: q('.wpm-op').value.trim(),
+      closing_meter: q('.wpm-meter').value === '' ? null : Number(q('.wpm-meter').value),
+      items, megger, notes,
+    };
+    const restore = beginSave(q('.wpm-save-btn'));
+    try {
+      const r = await api('POST', '/api/pm-records/wells', body, `Well PM — ${w.common_name}`);
+      showToast(r.queued ? 'Saved offline — will sync when back online' : 'Well PM saved');
+      // Update the row's status, clear the form, collapse.
+      const d = body.completed_date || todayISO();
+      w.last_pm_date = d;
+      w.days_since_pm = Math.round((Date.parse(todayISO()) - Date.parse(d)) / 86400000);
+      const st = wellPMStatus(w);
+      q('.status-dot').className = `status-dot ${st.cls}`;
+      const badge = q('.status-badge');
+      badge.className = `status-badge ${st.cls}`;
+      badge.textContent = st.badge;
+      q('.wpm-notes').value = '';
+      q('.wpm-meter').value = '';
+      q('.wpm-checklist').innerHTML = '<div class="placeholder-msg">Loading…</div>';
+      detail = null;
+      div.classList.remove('expanded');
+      formEl.style.display = 'none';
+      loadPMLastCompleted();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      restore();
+    }
+  });
+
+  return div;
+}
+
+function openWellPMHistory(w, records) {
+  el('pm-view-modal-title').textContent = `${w.common_name} — Wells PM`;
+  const body = el('pm-view-modal-body');
+  if (!records.length) {
+    body.innerHTML = '<div class="placeholder-msg">No PM records found.</div>';
+  } else {
+    const total = WELL_PM.steps.reduce((n, s) => n + 1 + (s.subs?.length || 0), 0);
+    body.innerHTML = records.map((r, i) => {
+      const checked = Object.values(r.checklist?.items || {}).filter(Boolean).length;
+      return `<div class="pm-history-item">
+        <div class="pm-history-header">
+          <span class="pm-history-date">${escHtml(wellPMShortDate(r.completed_date))}${r.completed_time ? ' · ' + escHtml(r.completed_time) : ''}</span>
+          <span class="pm-history-loc">${escHtml(r.checklist?.operator || r.completed_by_name || '')}</span>
+        </div>
+        <div class="pm-history-meta">${checked}/${total} items${r.closing_meter != null ? ` · Meter ${escHtml(String(r.closing_meter))}` : ''}${r.notes ? ' · ' + escHtml(r.notes) : ''}</div>
+        <div class="pm-history-actions"><button class="btn btn-secondary btn-xs" data-wpm-view="${i}">View</button></div>
+      </div>`;
+    }).join('');
+    body.querySelectorAll('[data-wpm-view]').forEach(btn =>
+      btn.addEventListener('click', () => showWellPMRecord(w, records[+btn.dataset.wpmView])));
+  }
+  el('pm-view-modal').classList.remove('hidden');
+}
+
+function showWellPMRecord(w, r) {
+  const cl = r.checklist || {};
+  el('pm-view-modal-title').textContent = `${w.common_name} — Wells PM`;
+  const body = el('pm-view-modal-body');
+  body.innerHTML = `
+    <div class="pm-view-meta">
+      <span>${escHtml(w.common_name)}${w.state_well_number ? ' · ' + escHtml(w.state_well_number) : ''}</span>
+      <span>${escHtml(localDateStr(r.completed_date, { month: 'long', day: 'numeric', year: 'numeric' }))}${r.completed_time ? ' · ' + escHtml(r.completed_time) : ''}</span>
+      <span>${escHtml(cl.operator || '')}${r.completed_by_name ? ` (${escHtml(r.completed_by_name)})` : ''}</span>
+      ${r.closing_meter != null ? `<span>Closing meter: ${escHtml(String(r.closing_meter))}</span>` : ''}
+    </div>
+    <div class="pm-view-list wpm-checklist">${wellPMChecklistHtml({}, cl)}</div>
+    ${r.notes ? `<div class="pm-view-notes"><strong>Notes:</strong> ${escHtml(r.notes)}</div>` : ''}`;
+  wellPMUpdateMegger(body.querySelector('.wpm-checklist'));
+  el('pm-view-modal').classList.remove('hidden');
 }
 
 // ── PM History ────────────────────────────────────────────────────────────────
@@ -11614,7 +12819,7 @@ let vehicleReportType = 'mileage';
 let lastReportRows  = [];
 
 // ── Navigation ────────────────────────────────────────────────────────────────
-const ALL_REPORT_PANELS = ['vehicles','kf','maintenance','pms','piezometers','canal','ponds','wells','pp'];
+const ALL_REPORT_PANELS = ['daily','vehicles','kf','maintenance','pms','piezometers','canal','ponds','wells','pp'];
 
 function initReportsScreen() {
   el('report-main').classList.remove('hidden');
@@ -11622,6 +12827,7 @@ function initReportsScreen() {
 }
 
 const REPORT_PANEL_NAMES = {
+  daily:        'Summary',
   vehicles:     'Vehicles',
   kf:           'KF Monthly',
   maintenance:  'Maintenance Issues',
@@ -11638,6 +12844,7 @@ function openReportPanel(cat) {
   el(`report-panel-${cat}`).classList.remove('hidden');
   setPanelNav(el('screen-reports'), closeReportPanel,
     'Reports - ' + (REPORT_PANEL_NAMES[cat] || cat));
+  if (cat === 'daily')       initDailySummaryPanel();
   if (cat === 'vehicles')    initVehicleReportPanel();
   if (cat === 'kf')          initKFReportPanel();
   if (cat === 'maintenance') initMaintenanceReportPanel();
@@ -11660,6 +12867,779 @@ el('screen-reports').addEventListener('click', e => {
   if (tile) openReportPanel(tile.dataset.reportCat);
 });
 // report-*-back buttons removed from HTML — navigation handled by setPanelNav()
+
+// ── Daily Summary ─────────────────────────────────────────────────────────────
+// One day's canal readings, staff gauges, well readings, water order vs read
+// and pumping plant hours, with anything out of the ordinary flagged. Built on
+// the server (buildDailySummary); the server saves a copy at 3:30 PM and a final
+// one after midnight, and marks what was added or changed after 3:30.
+let dsDay = null, lastDailySummary = null, _dsSeq = 0;
+// "Hide flags" switch (both tabs): drops the flag warnings — the "to check"
+// list, the ⚠ lines and highlights, the Check columns — from the screen and
+// from every export (CSV, Excel, PDF). The readings themselves always show.
+// Remembered on this device.
+let dsHideFlags = false;
+try { dsHideFlags = localStorage.getItem('wm.ds.hideFlags') === '1'; } catch (_) { /* storage blocked */ }
+const dsFlagsNote = () => (dsHideFlags ? ' · flags hidden' : '');
+const dsLocalDate = d => d.toLocaleDateString('en-CA');
+// The time the day's copy is saved (Settings → Summary Settings), e.g. "3:30 PM"
+function dsSnapLabel(d, short = false) {
+  const [h, m] = String(d?.settings?.snapshot_time || '15:30').split(':').map(Number);
+  const t = `${h % 12 || 12}:${String(m).padStart(2, '0')}`;
+  return short ? t : `${t} ${h < 12 ? 'AM' : 'PM'}`;
+}
+function dsStateText(d) {
+  const at = dsSnapLabel(d);
+  return {
+    preview: `Preview — the day’s report is saved at ${at}`,
+    open:    `Saved at ${at} · updates until midnight`,
+    final:   'Final',
+    live:    `No ${dsSnapLabel(d, true)} copy for this day — built from current readings`,
+  }[d.state] || d.state;
+}
+// "Numbers changed — report refreshed …" lines, oldest first
+function dsRefreshLines(d) {
+  return (d.refreshes || []).map(r => `Numbers changed — report refreshed ${dsFmtStamp(r.at)} by ${r.by}`
+    + ` (${r.changes} row${r.changes === 1 ? '' : 's'} changed)`);
+}
+const DS_SECTION_NAMES = { canal: 'Canal', gauges: 'Staff Gauge', wells: 'Well', order: 'Water Order', plants: 'Pumping Plant' };
+
+function initDailySummaryPanel() {
+  if (!dsDay) dsDay = todayISO();
+  dsSetMode(dsMode);   // reopens on the tab last used
+}
+
+function dsSetDay(day) {
+  const today = todayISO();
+  dsDay = day > today ? today : day;
+  loadDailySummary();
+}
+el('ds-prev').addEventListener('click', () => { const d = new Date(`${dsDay}T12:00`); d.setDate(d.getDate() - 1); dsSetDay(dsLocalDate(d)); });
+el('ds-next').addEventListener('click', () => { const d = new Date(`${dsDay}T12:00`); d.setDate(d.getDate() + 1); dsSetDay(dsLocalDate(d)); });
+el('ds-today').addEventListener('click', () => dsSetDay(todayISO()));
+el('ds-date').addEventListener('change', () => { if (el('ds-date').value) dsSetDay(el('ds-date').value); });
+
+async function loadDailySummary() {
+  const seq = ++_dsSeq;
+  el('ds-date').value = dsDay;
+  el('ds-date').max = todayISO();
+  el('ds-next').disabled = dsDay >= todayISO();
+  const out = el('ds-output');
+  out.innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  try {
+    const data = await api('GET', `/api/reports/daily-summary?date=${dsDay}`);
+    if (seq !== _dsSeq) return;
+    lastDailySummary = data;
+    renderDailySummary(data);
+  } catch (err) {
+    if (seq !== _dsSeq) return;
+    lastDailySummary = null;
+    // A day the server hasn't reached yet (phone clock ahead) says so
+    out.innerHTML = /not happened yet/.test(err.message || '')
+      ? `<div class="placeholder-msg">${escHtml(err.message)}.</div>`
+      : '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+const dsFmt = (v, d = 2) => (v == null ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+function dsFmtDate(day) {
+  return new Date(`${day}T12:00`).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+}
+function dsFmtStamp(ts) {
+  return ts ? new Date(ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+}
+function dsStateLine(d) {
+  // Readings only — order lines and plant totals move with them
+  const changes = Object.keys(d.marks || {}).filter(k => /^(canal|gauge|well):/.test(k)).length + (d.removed || []).length;
+  const parts = [dsStateText(d)];
+  if (d.state === 'final' && d.final_at) parts[0] = `Final · saved ${dsFmtStamp(d.final_at)}`;
+  if (d.snapshot_at && changes) parts.push(`${changes} change${changes === 1 ? '' : 's'} after ${dsSnapLabel(d)}`);
+  if (d.changed_since_final) parts.push(`${d.changed_since_final} reading${d.changed_since_final === 1 ? '' : 's'} edited since it was finalized`);
+  return parts.join(' · ');
+}
+// "after 3:30" badge for rows added or changed since the 3:30 snapshot
+function dsMarkHtml(d, r) {
+  const m = d.marks?.[r.key];
+  return m ? ` <span class="ds-mark">${m === 'added' ? 'added' : 'changed'} after ${dsSnapLabel(d, true)}</span>` : '';
+}
+// Every flag in the report, in section order, for the list at the top
+function dsAllFlags(d) {
+  const out = [];
+  const add = (sec, rows) => rows.forEach(r => (r.flags || []).forEach(f =>
+    out.push({ sec, name: r.name || r.label, time: r.time || '', text: f })));
+  add('canal', d.canal); add('gauges', d.gauges); add('wells', d.wells);
+  add('order', d.order?.lines || []); add('plants', d.plants);
+  return out;
+}
+
+function dsTable(cols, rows, rowFn) {
+  return `<div class="report-scroll"><table class="report-table ds-table">
+    <thead><tr>${cols.map(c => `<th${c.num ? ' class="report-num"' : ''}>${c.label}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => {
+      const flagged = !dsHideFlags && (r.flags || []).length > 0;
+      return `<tr${flagged ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>` + (flagged
+        ? `<tr class="ds-flag-line"><td colspan="${cols.length}">${r.flags.map(f => `&#9888; ${escHtml(f)}`).join('<br>')}</td></tr>` : '');
+    }).join('')}</tbody></table></div>`;
+}
+
+function renderDailySummary(d) {
+  const flags = dsAllFlags(d);
+  const empty = what => `<div class="placeholder-msg">No ${what} found.</div>`;
+  const tot = r => `${dsFmt(r.totalizer)}${r.corrected ? ' <span class="ds-dim">(corr.)</span>' : ''}`;
+  const since = r => (r.af_since == null ? '—'
+    : `${dsFmt(r.af_since)}${r.expected_af != null ? ` <span class="ds-dim">/ ~${dsFmt(r.expected_af)}</span>` : ''}`);
+
+  const canal = d.canal.length ? dsTable(
+    [{ label: 'Structure' }, { label: 'Time' }, { label: 'CFS', num: true }, { label: 'Totalizer AF', num: true },
+     { label: 'AF since last / expected', num: true }, { label: 'By' }],
+    d.canal, r => `<td>${escHtml(r.name)}${dsMarkHtml(d, r)}</td><td>${escHtml(r.time)}</td>
+      <td class="report-num">${dsFmt(r.cfs, 1)}</td><td class="report-num">${tot(r)}</td>
+      <td class="report-num">${since(r)}</td><td>${escHtml(r.entered_by)}</td>`) : empty('canal readings');
+
+  const gauges = d.gauges.length ? dsTable(
+    [{ label: 'Pond / Outlet' }, { label: 'Time' }, { label: 'Level ft', num: true }, { label: 'Change', num: true },
+     { label: 'Max', num: true }, { label: 'By' }],
+    d.gauges, r => `<td>${escHtml(r.name)}${r.location ? ` <span class="ds-dim">${escHtml(r.location)}</span>` : ''}${dsMarkHtml(d, r)}</td>
+      <td>${escHtml(r.time)}</td><td class="report-num">${dsFmt(r.level)}</td>
+      <td class="report-num">${r.change == null ? '—' : (r.change > 0 ? '+' : '') + dsFmt(r.change)}</td>
+      <td class="report-num">${r.max_gauge == null ? '' : dsFmt(r.max_gauge)}</td><td>${escHtml(r.entered_by)}</td>`) : empty('staff gauge readings');
+
+  const wells = d.wells.length ? dsTable(
+    [{ label: 'Well' }, { label: 'Time' }, { label: 'On/Off' }, { label: 'CFS', num: true }, { label: 'Totalizer AF', num: true },
+     { label: 'AF since last / expected', num: true }],
+    d.wells, r => `<td>${escHtml(r.name)}${dsMarkHtml(d, r)}</td><td>${escHtml(r.time)}</td><td>${escHtml(r.on_off)}</td>
+      <td class="report-num">${dsFmt(r.cfs, 2)}</td><td class="report-num">${dsFmt(r.totalizer)}</td>
+      <td class="report-num">${since(r)}</td>`) : empty('well readings');
+
+  const ol = d.order?.lines || [];
+  const order = !d.order?.has_order ? '<div class="placeholder-msg">No water order found for this day.</div>'
+    : ol.length ? dsTable(
+      [{ label: 'Order line' }, { label: 'Ordered', num: true }, { label: 'Read', num: true }, { label: 'Diff', num: true }, { label: 'Read at' }],
+      ol, r => `<td>${escHtml(r.label)} <span class="ds-dim">${r.section === 'inflow' ? 'in' : 'out'}</span></td>
+        <td class="report-num">${dsFmt(r.ordered, 1)}</td>
+        <td class="report-num">${r.linked ? dsFmt(r.actual, 1) : '<span class="ds-dim">not linked</span>'}</td>
+        <td class="report-num">${r.diff == null ? '' : (r.diff > 0 ? '+' : '') + dsFmt(r.diff, 1)}</td>
+        <td class="ds-dim">${r.linked ? r.structures.map(s => `${escHtml(s.name)}${s.time ? ' ' + escHtml(s.time) : ' (not read)'}`).join(', ') : ''}</td>`)
+    : empty('water order lines');
+
+  const plants = d.plants.length ? dsTable(
+    [{ label: 'Plant' }, { label: 'Pump hours', num: true }, { label: 'Pumps run', num: true }, { label: 'Readings', num: true }],
+    d.plants, r => `<td>${escHtml(r.name)}</td><td class="report-num">${dsFmt(r.pump_hours, 1)}</td>
+      <td class="report-num">${r.pumps_run}/${r.pumps}</td><td class="report-num">${r.readings}</td>`) : empty('pumping plant readings');
+
+  const flagBox = dsHideFlags ? '' : flags.length
+    ? `<div class="ds-flags ds-flags-warn"><div class="ds-flags-head">&#9888; ${flags.length} to check</div><ul>${flags.map(f =>
+        `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul></div>`
+    : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary.</div>';
+  const removed = (d.removed || []).length
+    ? `<div class="ds-note">Removed after ${dsSnapLabel(d)}: ${d.removed.map(escHtml).join(', ')}</div>` : '';
+  const cfg = d.settings || {};
+  // A finished day whose readings were corrected since: offer to rebuild it
+  const refreshBox = d.state === 'final' && d.changed_since_final > 0 && isSupervisorLevel(currentUser?.role)
+    ? `<div class="ds-refresh-box"><span>${d.changed_since_final} reading${d.changed_since_final === 1 ? ' on this report was' : 's on this report were'}
+        changed in the database after it was finished.</span>
+        <button class="btn btn-save btn-sm" id="ds-refresh-btn">Refresh Numbers</button></div>` : '';
+  const refreshLog = dsRefreshLines(d).length
+    ? `<div class="ds-refresh-log">${dsRefreshLines(d).map(t => `<div>&#8635; ${escHtml(t)}</div>`).join('')}</div>` : '';
+
+  el('ds-output').innerHTML = `
+    <div class="report-card ds-card">
+      <div class="report-title">Daily Summary</div>
+      <div class="report-subtitle">${escHtml(dsFmtDate(d.day))}</div>
+      <div class="ds-state ds-state-${d.state}">${escHtml(dsStateLine(d))}</div>
+      ${refreshLog}${refreshBox}${flagBox}${removed}
+      <div class="ds-counts">${d.canal.length} canal · ${d.gauges.length} staff gauge · ${d.wells.length} well reading${d.wells.length === 1 ? '' : 's'}</div>
+      <div class="report-section-title">Canal Readings</div>${canal}
+      <div class="report-section-title">Staff Gauges</div>${gauges}
+      <div class="report-section-title">Wells</div>${wells}
+      <div class="report-section-title ds-sec-row">Water Order vs Read
+        <button class="btn btn-secondary btn-xs" id="ds-links-btn">Link Turnouts</button></div>${order}
+      <div class="report-section-title">Pumping Plants</div>${plants}
+      ${dsHideFlags ? '' : `<div class="ds-note">${escHtml(dsLimitsText(cfg))}</div>`}
+    </div>`;
+  el('ds-links-btn').addEventListener('click', openDsLinks);
+  el('ds-refresh-btn')?.addEventListener('click', () => refreshDailySummary(d));
+}
+
+// The limits a report was built with, in words (screen, CSV and PDF)
+function dsLimitsText(c) {
+  const v = (k, def) => (c[k] ?? def);
+  return `Totalizer: AF since the last reading vs what its CFS would give over that time (last reading within `
+    + `${v('totalizer_max_days', 7)} days); flagged if backwards, or off by more than ${v('totalizer_tol_pct', 25)}% and `
+    + `${v('totalizer_min_af', 1)} AF. Staff gauge: above max, or more than ${v('gauge_jump_ft', 1)} ft from the last reading. `
+    + `Water order: read CFS (latest that day, at the linked structures) more than ${v('order_tol_cfs', 5)} cfs and `
+    + `${v('order_tol_pct', 10)}% from ordered. Limits are set in Settings → Summary Settings.`;
+}
+
+async function refreshDailySummary(d) {
+  const n = d.changed_since_final;
+  if (!confirm(`Rebuild ${dsFmtDate(d.day)} from the database as it is now?\n\n`
+    + `${n} reading${n === 1 ? ' has' : 's have'} changed. The report will note that the numbers were refreshed, when and by whom.`)) return;
+  const btn = el('ds-refresh-btn');
+  const _save = beginSave(btn);
+  try {
+    await api('POST', '/api/reports/daily-summary/refresh', { date: d.day });
+    showToast('Report refreshed', 'success');
+    loadDailySummary();
+  } catch (err) {
+    showToast(err.message, 'error');
+    _save();
+  }
+}
+
+// ── Link water order lines to canal structures ──
+let _dsLinks = null;
+async function openDsLinks() {
+  el('ds-links-modal').classList.remove('hidden');
+  const body = el('ds-links-body');
+  body.innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  try {
+    const r = await api('GET', '/api/reports/daily-summary/links');
+    _dsLinks = { ...r, links: Object.fromEntries(Object.entries(r.links || {}).map(([k, v]) => [k, v.map(Number)])) };
+    renderDsLinks();
+  } catch {
+    body.innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+function renderDsLinks() {
+  const { lines, structures, links } = _dsLinks;
+  const nameOf = new Map(structures.map(s => [s.structure_id, s.structure_name]));
+  const opts = structures.map(s => `<option value="${s.structure_id}">${escHtml(s.structure_name)}</option>`).join('');
+  el('ds-links-body').innerHTML = ['inflow', 'outflow'].map(sec => `
+    <div class="report-section-title">${sec === 'inflow' ? 'Inflow' : 'Outflow'}</div>
+    ${lines.filter(l => l.section === sec).map(l => `
+      <div class="ds-link-row" data-line="${escHtml(l.line)}">
+        <div class="ds-link-label">${escHtml(l.label)}</div>
+        <div class="ds-link-chips">${(links[l.line] || []).map(id =>
+          `<span class="ds-link-chip">${escHtml(nameOf.get(id) || '#' + id)}<button type="button" data-remove="${id}" aria-label="Remove">&times;</button></span>`).join('')}
+          <select class="ctrl-select ds-link-add"><option value="">+ Add structure…</option>${opts}</select>
+        </div>
+      </div>`).join('')}`).join('');
+  el('ds-links-body').querySelectorAll('.ds-link-row').forEach(row => {
+    const line = row.dataset.line;
+    row.querySelector('.ds-link-add').addEventListener('change', e => {
+      const id = Number(e.target.value);
+      if (!id) return;
+      links[line] = [...new Set([...(links[line] || []), id])];
+      renderDsLinks();
+    });
+    row.querySelectorAll('[data-remove]').forEach(b => b.addEventListener('click', () => {
+      links[line] = (links[line] || []).filter(x => x !== Number(b.dataset.remove));
+      renderDsLinks();
+    }));
+  });
+}
+const closeDsLinks = () => el('ds-links-modal').classList.add('hidden');
+el('ds-links-close').addEventListener('click', closeDsLinks);
+el('ds-links-cancel').addEventListener('click', closeDsLinks);
+el('ds-links-save').addEventListener('click', async () => {
+  if (!_dsLinks) return;
+  const _save = beginSave(el('ds-links-save'));
+  try {
+    await api('PUT', '/api/reports/daily-summary/links', { links: _dsLinks.links });
+    showToast('Turnout links saved', 'success');
+    closeDsLinks();
+    loadDailySummary();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    _save();
+  }
+});
+
+// ── Exports ──
+el('ds-export-btn').addEventListener('click', () => {
+  if (!lastDailySummary) return showToast('No report data to export', 'error');
+  exportContext = 'daily-summary';
+  el('export-modal-subtitle').textContent = `Daily Summary — ${dsFmtDate(lastDailySummary.day)}${dsFlagsNote()}`;
+  el('export-modal').classList.remove('hidden');
+});
+
+function dsCsv(d) {
+  const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+  const line = a => a.map(q).join(',');
+  const chk = r => (r.flags || []).join('; ');
+  const C = v => (dsHideFlags ? [] : [v]);   // the Check column, left out when flags are hidden
+  const snap = dsSnapLabel(d, true);
+  const mark = r => ({ added: `Added after ${snap}`, changed: `Changed after ${snap}` }[d.marks?.[r.key]] || '');
+  const out = [line([`Daily Summary — ${d.day}`]), line([dsStateLine(d)]), ...dsRefreshLines(d).map(t => line([t])), '',
+    ...(dsHideFlags ? [] : [line(['Flagged']), ...dsAllFlags(d).map(f => line([`${DS_SECTION_NAMES[f.sec]} · ${f.name} ${f.time}`.trim(), f.text])), '']),
+    line(['Canal Readings']), line(['Structure', 'Time', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', 'Entered by', 'Notes', ...C('Check'), `After ${snap}`]),
+    ...d.canal.map(r => line([r.name, r.time, r.cfs, r.totalizer, r.af_since, r.expected_af, r.entered_by, r.notes, ...C(chk(r)), mark(r)])), '',
+    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Time', 'Level ft', 'Previous', 'Change', 'Max', 'Entered by', ...C('Check'), `After ${snap}`]),
+    ...d.gauges.map(r => line([r.location, r.name, r.time, r.level, r.prev_level, r.change, r.max_gauge, r.entered_by, ...C(chk(r)), mark(r)])), '',
+    line(['Wells']), line(['Well', 'Time', 'On/Off', 'CFS', 'Totalizer AF', 'AF since last', 'Expected AF', ...C('Check'), `After ${snap}`]),
+    ...d.wells.map(r => line([r.name, r.time, r.on_off, r.cfs, r.totalizer, r.af_since, r.expected_af, ...C(chk(r)), mark(r)])), '',
+    line(['Water Order vs Read']), line(['Line', 'Section', 'Ordered CFS', 'Read CFS', 'Diff', ...C('Check')]),
+    ...(d.order?.lines || []).map(r => line([r.label, r.section, r.ordered, r.linked ? r.actual : 'not linked', r.diff, ...C(chk(r))])), '',
+    line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps run', 'Readings', ...C('Check')]),
+    ...d.plants.map(r => line([r.name, r.pump_hours, `${r.pumps_run}/${r.pumps}`, r.readings, ...C(chk(r))])), '',
+    ...(dsHideFlags ? [] : [line([dsLimitsText(d.settings || {})])]),
+  ];
+  return out.join('\r\n');
+}
+
+// Own markup (not the screen's) so it fits one page where possible
+const DS_PDF_CSS = `
+  .pdf-root, .pdf-root * { color: #000; }
+  .ds-p-title { font-size: 13pt; font-weight: 700; text-align: center; }
+  .ds-p-sub { font-size: 8.5pt; text-align: center; margin: 1px 0 6px; }
+  .ds-p-h { font-size: 8pt; font-weight: 700; text-transform: uppercase; border-bottom: 1px solid #000; margin: 7px 0 2px; padding-bottom: 1px; }
+  .ds-p-flags { border: 1px solid #b45309; background: #fff7e6; padding: 3px 6px; font-size: 7.5pt; margin-bottom: 4px; }
+  .ds-p-flags div { margin: 1px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 7.5pt; }
+  th { text-align: left; font-size: 6.8pt; text-transform: uppercase; border-bottom: 1px solid #000; padding: 1px 3px; }
+  td { padding: 1px 3px; border-bottom: 0.5px solid #ddd; vertical-align: top; }
+  .n { text-align: right; white-space: nowrap; }
+  .f td { background: #fff3cd; }
+  .fl td { font-size: 7pt; color: #92400e; border-bottom: 0.5px solid #ddd; padding-left: 10px; }
+  .m { font-size: 6.5pt; color: #1d4ed8; }
+  .note { font-size: 6.8pt; color: #333; margin-top: 4px; }
+  .ds-p-refresh { font-size: 7.5pt; color: #1d4ed8; text-align: center; margin-bottom: 2px; }
+  .ms-p-flag-day { font-weight: 700; font-size: 7.5pt; margin-top: 3px; }
+  tr { page-break-inside: avoid; }`;
+
+function buildDailySummaryPdfHtml(d) {
+  const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
+  const mk = r => (d.marks?.[r.key] ? ` <span class="m">(${d.marks[r.key]} after ${dsSnapLabel(d, true)})</span>` : '');
+  const tbl = (head, rows, cells) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
+    rows.map(r => `<tr${!dsHideFlags && (r.flags || []).length ? ' class="f"' : ''}>${cells(r)}</tr>${!dsHideFlags && (r.flags || []).length
+      ? `<tr class="fl"><td colspan="${head.length}">&#9888; ${r.flags.map(escHtml).join(' &nbsp;&#9888; ')}</td></tr>` : ''}`).join('')}</tbody></table>`
+    : '<div class="note">None.</div>';
+  const flags = dsAllFlags(d);
+  return `
+    <div class="ds-p-title">Daily Summary — ${escHtml(dsFmtDate(d.day))}</div>
+    <div class="ds-p-sub">${escHtml(dsStateLine(d))}</div>
+    ${dsRefreshLines(d).map(t => `<div class="ds-p-refresh">&#8635; ${escHtml(t)}</div>`).join('')}
+    ${dsHideFlags ? '' : `<div class="ds-p-flags">${flags.length ? `<strong>&#9888; ${flags.length} to check</strong>${flags.map(f =>
+      `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`
+      : 'No readings out of the ordinary.'}</div>`}
+    <div class="ds-p-h">Canal Readings (${d.canal.length})</div>
+    ${tbl([['Structure'], ['Time'], ['CFS', 1], ['Totalizer AF', 1], ['AF since', 1], ['Expected', 1], ['By']], d.canal, r =>
+      `<td>${escHtml(r.name)}${mk(r)}</td><td>${escHtml(r.time)}</td><td class="n">${f2(r.cfs, 1)}</td><td class="n">${f2(r.totalizer)}</td>
+       <td class="n">${f2(r.af_since)}</td><td class="n">${f2(r.expected_af)}</td><td>${escHtml(r.entered_by)}</td>`)}
+    <div class="ds-p-h">Staff Gauges (${d.gauges.length})</div>
+    ${tbl([['Pond / Outlet'], ['Location'], ['Time'], ['Level', 1], ['Change', 1], ['Max', 1], ['By']], d.gauges, r =>
+      `<td>${escHtml(r.name)}${mk(r)}</td><td>${escHtml(r.location)}</td><td>${escHtml(r.time)}</td><td class="n">${f2(r.level)}</td>
+       <td class="n">${r.change == null ? '' : (r.change > 0 ? '+' : '') + f2(r.change)}</td><td class="n">${f2(r.max_gauge)}</td><td>${escHtml(r.entered_by)}</td>`)}
+    <div class="ds-p-h">Wells (${d.wells.length})</div>
+    ${tbl([['Well'], ['Time'], ['On/Off'], ['CFS', 1], ['Totalizer AF', 1], ['AF since', 1], ['Expected', 1]], d.wells, r =>
+      `<td>${escHtml(r.name)}${mk(r)}</td><td>${escHtml(r.time)}</td><td>${escHtml(r.on_off)}</td><td class="n">${f2(r.cfs)}</td>
+       <td class="n">${f2(r.totalizer)}</td><td class="n">${f2(r.af_since)}</td><td class="n">${f2(r.expected_af)}</td>`)}
+    <div class="ds-p-h">Water Order vs Read</div>
+    ${d.order?.has_order ? tbl([['Line'], ['Ordered', 1], ['Read', 1], ['Diff', 1]], d.order.lines, r =>
+      `<td>${escHtml(r.label)}</td><td class="n">${f2(r.ordered, 1)}</td><td class="n">${r.linked ? f2(r.actual, 1) : 'not linked'}</td>
+       <td class="n">${r.diff == null ? '' : (r.diff > 0 ? '+' : '') + f2(r.diff, 1)}</td>`) : '<div class="note">No water order for this day.</div>'}
+    <div class="ds-p-h">Pumping Plants</div>
+    ${tbl([['Plant'], ['Pump hours', 1], ['Pumps run', 1], ['Readings', 1]], d.plants, r =>
+      `<td>${escHtml(r.name)}</td><td class="n">${f2(r.pump_hours, 1)}</td><td class="n">${r.pumps_run}/${r.pumps}</td><td class="n">${r.readings}</td>`)}
+    ${(d.removed || []).length ? `<div class="note">Removed after ${dsSnapLabel(d)}: ${d.removed.map(escHtml).join(', ')}</div>` : ''}
+    ${dsHideFlags ? '' : `<div class="note">${escHtml(dsLimitsText(d.settings || {}))}</div>`}`;
+}
+
+// ── Summary → Monthly ─────────────────────────────────────────────────────────
+// The month's flags (grouped by day), the names flagged on more than one day,
+// monthly totals (canal AF, well AF, pump hours) and staff gauge ranges.
+// Built on the server (buildMonthlySummary).
+let dsMode = 'daily', msMonth = null, lastMonthlySummary = null, _msSeq = 0;
+const msThisMonth = () => todayISO().slice(0, 7);
+
+function dsSetMode(mode) {
+  dsMode = mode;
+  document.querySelectorAll('#ds-mode-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === mode));
+  const monthly = mode === 'monthly';
+  el('ds-daily-bar').classList.toggle('hidden', monthly);
+  el('ds-output').classList.toggle('hidden', monthly);
+  el('ms-bar').classList.toggle('hidden', !monthly);
+  el('ms-output').classList.toggle('hidden', !monthly);
+  if (monthly) { if (!msMonth) msMonth = msThisMonth(); loadMonthlySummary(); }
+  else loadDailySummary();
+}
+document.querySelectorAll('#ds-mode-seg .seg-btn').forEach(b => b.addEventListener('click', () => dsSetMode(b.dataset.val)));
+el('ds-hide-flags').checked = dsHideFlags;
+el('ds-hide-flags').addEventListener('change', e => {
+  dsHideFlags = e.target.checked;
+  try { localStorage.setItem('wm.ds.hideFlags', dsHideFlags ? '1' : '0'); } catch (_) { /* storage blocked */ }
+  if (lastDailySummary) renderDailySummary(lastDailySummary);
+  if (lastMonthlySummary) renderMonthlySummary(lastMonthlySummary);
+});
+
+function msShift(by) {
+  const [y, m] = msMonth.split('-').map(Number);
+  const d = new Date(y, m - 1 + by, 1);
+  msSetMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+}
+function msSetMonth(month) {
+  const max = msThisMonth();
+  msMonth = month > max ? max : month;
+  loadMonthlySummary();
+}
+el('ms-prev').addEventListener('click', () => msShift(-1));
+el('ms-next').addEventListener('click', () => msShift(1));
+el('ms-month').addEventListener('change', () => { if (el('ms-month').value) msSetMonth(el('ms-month').value); });
+
+async function loadMonthlySummary() {
+  const seq = ++_msSeq;
+  el('ms-month').value = msMonth;
+  el('ms-month').max = msThisMonth();
+  el('ms-next').disabled = msMonth >= msThisMonth();
+  const out = el('ms-output');
+  out.innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  try {
+    const data = await api('GET', `/api/reports/monthly-summary?month=${msMonth}`);
+    if (seq !== _msSeq) return;
+    lastMonthlySummary = data;
+    renderMonthlySummary(data);
+  } catch (err) {
+    if (seq !== _msSeq) return;
+    lastMonthlySummary = null;
+    out.innerHTML = /not started yet/.test(err.message || '')
+      ? `<div class="placeholder-msg">${escHtml(err.message)}.</div>`
+      : '<div class="placeholder-msg">Failed to load.</div>';
+  }
+}
+
+function msFmtMonth(month) {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+const msFmtDay = day => new Date(`${day}T12:00`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+const msRange = m => (m.through_today ? `${msFmtMonth(m.month)} · through ${msFmtDay(m.last)}` : msFmtMonth(m.month));
+function msByDay(flags) {
+  const days = new Map();
+  flags.forEach(f => { if (!days.has(f.day)) days.set(f.day, []); days.get(f.day).push(f); });
+  return [...days.entries()];
+}
+const msSum = (rows, k) => rows.reduce((t, r) => t + (r[k] || 0), 0);
+const msEst = r => [r.start_est && 'start', r.end_est && 'end'].filter(Boolean).join(' & ');
+
+function renderMonthlySummary(m) {
+  const empty = what => `<div class="placeholder-msg">No ${what} found.</div>`;
+  const tbl = (cols, rows, rowFn, foot) => `<div class="report-scroll"><table class="report-table ds-table">
+    <thead><tr>${cols.map(c => `<th${c.num ? ' class="report-num"' : ''}>${c.label}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr${r._warn && !dsHideFlags ? ' class="ds-flag-row"' : ''}>${rowFn(r)}</tr>`).join('')}</tbody>
+    ${foot ? `<tfoot><tr>${foot}</tr></tfoot>` : ''}</table></div>`;
+
+  const flagsHtml = dsHideFlags ? '' : m.flags.length
+    ? `<div class="ds-flags ds-flags-warn"><div class="ds-flags-head">&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</div>
+        ${msByDay(m.flags).map(([day, fs]) => `<div class="ms-flag-day">${escHtml(msFmtDay(day))}</div><ul>${fs.map(f =>
+          `<li><strong>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''}</strong> — ${escHtml(f.text)}</li>`).join('')}</ul>`).join('')}</div>`
+    : '<div class="ds-flags ds-flags-ok">No readings out of the ordinary this month.</div>';
+  const repeat = !dsHideFlags && m.repeat.length
+    ? `<div class="report-section-title">Flagged on more than one day</div>
+       <div class="ms-repeat">${m.repeat.map(r => `<span class="ms-repeat-chip">${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)}
+         <strong>${r.days} days</strong></span>`).join('')}</div>` : '';
+
+  const canal = m.canal.length ? tbl(
+    [{ label: 'Turnout / turn-in' }, { label: 'AF', num: true }, { label: 'Days', num: true }],
+    m.canal, r => `<td>${escHtml(r.name)}${r.pending ? ` <span class="ds-dim">${r.pending} day${r.pending === 1 ? '' : 's'} pending</span>` : ''}</td>
+      <td class="report-num">${dsFmt(r.af)}</td><td class="report-num">${r.days}</td>`,
+    `<td>Total</td><td class="report-num">${m.canal.some(r => r.af != null) ? dsFmt(msSum(m.canal, 'af')) : '—'}</td><td></td>`) : empty('canal readings');
+
+  const wells = m.wells.length ? tbl(
+    [{ label: 'Well' }, { label: 'Area' }, { label: 'AF', num: true }, { label: 'Readings', num: true }],
+    m.wells, r => `<td>${escHtml(r.name)}${msEst(r) ? ` <span class="ds-dim">est. ${msEst(r)}</span>` : ''}</td>
+      <td>${escHtml(r.area)}</td><td class="report-num">${dsFmt(r.af)}</td><td class="report-num">${r.readings}</td>`,
+    `<td>Total</td><td></td><td class="report-num">${dsFmt(msSum(m.wells, 'af'))}</td><td></td>`) : empty('well totalizer readings');
+
+  const plants = m.plants.length ? tbl(
+    [{ label: 'Plant' }, { label: 'Pump hours', num: true }, { label: 'Pumps', num: true }],
+    m.plants, r => `<td>${escHtml(r.name)}</td><td class="report-num">${dsFmt(r.pump_hours, 1)}</td><td class="report-num">${r.pumps}</td>`)
+    : empty('pumping plant readings');
+
+  const gauges = m.gauges.length ? tbl(
+    [{ label: 'Pond / Outlet' }, { label: 'Low', num: true }, { label: 'High', num: true }, { label: 'Last', num: true },
+     { label: 'Max', num: true }, { label: 'Days over', num: true }, { label: 'Readings', num: true }],
+    m.gauges.map(r => ({ ...r, _warn: r.days_over > 0 })),
+    r => `<td>${escHtml(r.name)}${r.location ? ` <span class="ds-dim">${escHtml(r.location)}</span>` : ''}</td>
+      <td class="report-num">${dsFmt(r.low)}</td><td class="report-num">${dsFmt(r.high)}</td>
+      <td class="report-num">${dsFmt(r.last)} <span class="ds-dim">${escHtml(msFmtDay(r.last_date))}</span></td>
+      <td class="report-num">${r.max_gauge == null ? '' : dsFmt(r.max_gauge)}</td>
+      <td class="report-num">${r.days_over || ''}</td><td class="report-num">${r.readings}</td>`) : empty('staff gauge readings');
+
+  el('ms-output').innerHTML = `
+    <div class="report-card ds-card">
+      <div class="report-title">Monthly Summary</div>
+      <div class="report-subtitle">${escHtml(msRange(m))}</div>
+      ${flagsHtml}${repeat}
+      <div class="report-section-title">Canal Turnouts — AF for the month</div>${canal}
+      <div class="report-section-title">Wells — AF for the month</div>${wells}
+      <div class="report-section-title">Pumping Plants — pump hours</div>${plants}
+      <div class="report-section-title">Staff Gauges — range for the month</div>${gauges}
+      <div class="ds-note">${dsHideFlags ? '' : `Flags come from each day's finished Daily Summary (refreshed copies included), or are built from the
+        readings for days not finished yet. `}Canal AF is midnight to midnight, as on the Canal Monthly report; well AF is the
+        totalizer change across the month, estimated between readings at the ends (est.).</div>
+    </div>`;
+}
+
+el('ms-export-btn').addEventListener('click', () => {
+  if (!lastMonthlySummary) return showToast('No report data to export', 'error');
+  exportContext = 'monthly-summary';
+  el('export-modal-subtitle').textContent = `Monthly Summary — ${msRange(lastMonthlySummary)}${dsFlagsNote()}`;
+  el('export-modal').classList.remove('hidden');
+});
+
+function msCsv(m) {
+  const q = v => (v == null || v === '') ? '' : /[,"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+  const line = a => a.map(q).join(',');
+  return [line([`Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`]), '',
+    ...(dsHideFlags ? [] : [
+      line(['Flagged on more than one day', 'Days']), ...m.repeat.map(r => line([`${DS_SECTION_NAMES[r.sec]} · ${r.name}`, r.days])), '',
+      line(['Flags']), line(['Date', 'Section', 'Name', 'Time', 'Check']),
+      ...m.flags.map(f => line([f.day, DS_SECTION_NAMES[f.sec], f.name, f.time, f.text])), '']),
+    line(['Canal Turnouts']), line(['Turnout / turn-in', 'AF', 'Days with AF', 'Days pending']),
+    ...m.canal.map(r => line([r.name, r.af, r.days, r.pending])), line(['Total', msSum(m.canal, 'af').toFixed(2)]), '',
+    line(['Wells']), line(['Well', 'Area', 'AF', 'Readings', 'Estimated ends']),
+    ...m.wells.map(r => line([r.name, r.area, r.af, r.readings, msEst(r)])), line(['Total', '', msSum(m.wells, 'af').toFixed(2)]), '',
+    line(['Pumping Plants']), line(['Plant', 'Pump hours', 'Pumps']), ...m.plants.map(r => line([r.name, r.pump_hours, r.pumps])), '',
+    line(['Staff Gauges']), line(['Location', 'Pond / Outlet', 'Low', 'High', 'Last', 'Last read', 'Max', 'Days above max', 'Readings']),
+    ...m.gauges.map(r => line([r.location, r.name, r.low, r.high, r.last, r.last_date, r.max_gauge, r.days_over, r.readings])),
+  ].join('\r\n');
+}
+
+function buildMonthlySummaryPdfHtml(m) {
+  const f2 = (v, n = 2) => (v == null ? '' : Number(v).toFixed(n));
+  const tbl = (head, rows, cells, foot) => rows.length ? `<table><thead><tr>${head.map(h => `<th${h[1] ? ' class="n"' : ''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${
+    rows.map(r => `<tr${r._warn && !dsHideFlags ? ' class="f"' : ''}>${cells(r)}</tr>`).join('')}${foot ? `<tr>${foot}</tr>` : ''}</tbody></table>`
+    : '<div class="note">None.</div>';
+  return `
+    <div class="ds-p-title">Monthly Summary — ${escHtml(msFmtMonth(m.month))}</div>
+    <div class="ds-p-sub">${m.through_today ? `Through ${escHtml(msFmtDay(m.last))}` : ''}</div>
+    ${dsHideFlags ? '' : `<div class="ds-p-flags">${m.flags.length ? `<strong>&#9888; ${m.flags.length} flag${m.flags.length === 1 ? '' : 's'} this month</strong>${
+      msByDay(m.flags).map(([day, fs]) => `<div class="ms-p-flag-day">${escHtml(msFmtDay(day))}</div>${fs.map(f =>
+        `<div>${escHtml(DS_SECTION_NAMES[f.sec])} · ${escHtml(f.name)}${f.time ? ' ' + escHtml(f.time) : ''} — ${escHtml(f.text)}</div>`).join('')}`).join('')}`
+      : 'No readings out of the ordinary this month.'}</div>`}
+    ${!dsHideFlags && m.repeat.length ? `<div class="note"><strong>Flagged on more than one day:</strong> ${m.repeat.map(r =>
+      `${escHtml(DS_SECTION_NAMES[r.sec])} · ${escHtml(r.name)} (${r.days})`).join(', ')}</div>` : ''}
+    <div class="ds-p-h">Canal Turnouts — AF</div>
+    ${tbl([['Turnout / turn-in'], ['AF', 1], ['Days', 1], ['Pending', 1]], m.canal, r =>
+      `<td>${escHtml(r.name)}</td><td class="n">${f2(r.af)}</td><td class="n">${r.days}</td><td class="n">${r.pending || ''}</td>`,
+      `<td><strong>Total</strong></td><td class="n"><strong>${m.canal.some(r => r.af != null) ? f2(msSum(m.canal, 'af')) : '—'}</strong></td><td></td><td></td>`)}
+    <div class="ds-p-h">Wells — AF</div>
+    ${tbl([['Well'], ['Area'], ['AF', 1], ['Readings', 1]], m.wells, r =>
+      `<td>${escHtml(r.name)}${msEst(r) ? ` <span class="m">(est. ${msEst(r)})</span>` : ''}</td><td>${escHtml(r.area)}</td><td class="n">${f2(r.af)}</td><td class="n">${r.readings}</td>`,
+      `<td><strong>Total</strong></td><td></td><td class="n"><strong>${f2(msSum(m.wells, 'af'))}</strong></td><td></td>`)}
+    <div class="ds-p-h">Pumping Plants — pump hours</div>
+    ${tbl([['Plant'], ['Pump hours', 1], ['Pumps', 1]], m.plants, r =>
+      `<td>${escHtml(r.name)}</td><td class="n">${f2(r.pump_hours, 1)}</td><td class="n">${r.pumps}</td>`)}
+    <div class="ds-p-h">Staff Gauges — range</div>
+    ${tbl([['Pond / Outlet'], ['Location'], ['Low', 1], ['High', 1], ['Last', 1], ['Max', 1], ['Days over', 1], ['Readings', 1]],
+      m.gauges.map(r => ({ ...r, _warn: r.days_over > 0 })), r =>
+      `<td>${escHtml(r.name)}</td><td>${escHtml(r.location)}</td><td class="n">${f2(r.low)}</td><td class="n">${f2(r.high)}</td>
+       <td class="n">${f2(r.last)}${r.last_date ? ` <span class="m">${escHtml(msFmtDay(r.last_date))}</span>` : ''}</td><td class="n">${f2(r.max_gauge)}</td>
+       <td class="n">${r.days_over || ''}</td><td class="n">${r.readings}</td>`)}`;
+}
+
+// ── Settings → SCADA Alarms ──
+// Pushover accounts, the call order (who gets an alarm and how long to wait
+// before the next person) and the on/off switch. Supervisor / admin only.
+let _scaCfg = null;
+const scaNewId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+async function initScadaAlarmSettingsPanel() {
+  const msg = el('sca-msg');
+  el('sca-form').classList.add('hidden');
+  msg.textContent = 'Loading…'; msg.classList.remove('hidden');
+  clearError('sca-error');
+  try {
+    _scaCfg = await api('GET', '/api/settings/scada-alarms');
+  } catch {
+    msg.textContent = 'Failed to load.';
+    return;
+  }
+  _scaCfg.accounts = _scaCfg.accounts || [];
+  _scaCfg.steps = _scaCfg.steps || [];
+  el('sca-enabled').checked = !!_scaCfg.enabled;
+  el('sca-token').value = '';
+  el('sca-token').placeholder = _scaCfg.token_set ? `Saved (${_scaCfg.token_hint})` : 'Paste your Pushover app token';
+  el('sca-token').disabled = _scaCfg.token_source === 'env';
+  el('sca-token-hint').textContent = _scaCfg.token_source === 'env'
+    ? 'Set in the server’s .env (PUSHOVER_APP_TOKEN), which takes priority. Change it there.'
+    : (_scaCfg.token_set ? 'Leave blank to keep the saved token, or paste a new one to replace it. ' : '')
+      + 'Create an application at pushover.net → Your Applications; its API token goes here.';
+  el('sca-app-url').value = _scaCfg.app_url || '';
+  el('sca-repeat').value = _scaCfg.repeat_min ?? 15;
+  el('sca-comm-enabled').checked = _scaCfg.comm_enabled !== false;
+  el('sca-comm-min').value = _scaCfg.comm_min ?? 15;
+  scaRenderAccounts();
+  scaRenderSteps();
+  msg.classList.add('hidden');
+  el('sca-form').classList.remove('hidden');
+}
+
+// Read the account rows back into _scaCfg (keeps typed values across re-renders)
+function scaReadForm() {
+  el('sca-accounts').querySelectorAll('.sca-acct').forEach(row => {
+    const a = _scaCfg.accounts.find(x => x.id === row.dataset.id);
+    if (!a) return;
+    a.name = row.querySelector('.sca-a-name').value.trim();
+    a.user_key = row.querySelector('.sca-a-key').value.trim();
+    a.device = row.querySelector('.sca-a-device').value.trim();
+  });
+  el('sca-steps').querySelectorAll('.sca-step').forEach((row, i) => {
+    const s = _scaCfg.steps[i];
+    if (!s) return;
+    s.account_id = row.querySelector('.sca-s-acct').value;
+    const w = row.querySelector('.sca-s-wait');
+    if (w) s.wait_min = w.value === '' ? '' : Number(w.value);
+  });
+}
+
+function scaRenderAccounts() {
+  const box = el('sca-accounts');
+  box.innerHTML = _scaCfg.accounts.length ? _scaCfg.accounts.map(a => `
+    <div class="sca-acct" data-id="${escHtml(a.id)}">
+      <div class="sca-acct-grid">
+        <label class="sca-label">Nickname <input class="ctrl-input sca-a-name" placeholder="e.g. On-call 1, Mike" maxlength="60" value="${escHtml(a.name || '')}"></label>
+        <label class="sca-label">Pushover user key <input class="ctrl-input sca-a-key" placeholder="30 letters and numbers" maxlength="30" autocomplete="off" spellcheck="false" value="${escHtml(a.user_key || '')}"></label>
+        <label class="sca-label">Device <input class="ctrl-input sca-a-device" placeholder="Optional — blank = all" maxlength="25" value="${escHtml(a.device || '')}"></label>
+      </div>
+      <div class="sca-acct-btns">
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-test="${escHtml(a.id)}">Send Test</button>
+        <button type="button" class="btn btn-danger btn-sm" data-sca-del="${escHtml(a.id)}">Remove</button>
+      </div>
+    </div>`).join('') : '<div class="placeholder-msg">No Pushover accounts found.</div>';
+}
+
+function scaRenderSteps() {
+  const box = el('sca-steps');
+  const opts = sel => `<option value="">Choose…</option>` + _scaCfg.accounts.map(a =>
+    `<option value="${escHtml(a.id)}"${a.id === sel ? ' selected' : ''}>${escHtml(a.name || '(no name)')}</option>`).join('');
+  box.innerHTML = _scaCfg.steps.length ? _scaCfg.steps.map((s, i) => `
+    <div class="sca-step">
+      <span class="sca-step-num">${i + 1}</span>
+      <div class="sca-step-main">
+        <select class="ctrl-input sca-s-acct">${opts(s.account_id)}</select>
+        ${i === 0 ? '<span class="sca-step-wait">right away</span>'
+          : `<span class="sca-step-wait">wait <input type="number" class="ctrl-input ctrl-input-sm sca-s-wait" min="1" max="240" step="1" inputmode="numeric" value="${escHtml(String(s.wait_min ?? 5))}" aria-label="Minutes to wait before step ${i + 1}"> min after step ${i}</span>`}
+      </div>
+      <div class="sca-step-btns">
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">&#8593;</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-sca-down="${i}" ${i === _scaCfg.steps.length - 1 ? 'disabled' : ''} aria-label="Move down">&#8595;</button>
+        <button type="button" class="btn btn-danger btn-sm" data-sca-rm="${i}" aria-label="Remove step">&times;</button>
+      </div>
+    </div>`).join('') : '<div class="placeholder-msg">No call order steps found.</div>';
+}
+
+el('sca-add-account').addEventListener('click', () => {
+  scaReadForm();
+  _scaCfg.accounts.push({ id: scaNewId(), name: '', user_key: '', device: '' });
+  scaRenderAccounts(); scaRenderSteps();
+  el('sca-accounts').querySelector('.sca-acct:last-child .sca-a-name')?.focus();
+});
+el('sca-add-step').addEventListener('click', () => {
+  scaReadForm();
+  if (!_scaCfg.accounts.length) return showError('sca-error', 'Add a Pushover account first.');
+  const used = new Set(_scaCfg.steps.map(s => s.account_id));
+  const next = _scaCfg.accounts.find(a => !used.has(a.id)) || _scaCfg.accounts[0];
+  _scaCfg.steps.push({ account_id: next.id, wait_min: 5 });
+  scaRenderSteps();
+});
+el('sca-accounts').addEventListener('click', async e => {
+  const del = e.target.closest('[data-sca-del]');
+  const test = e.target.closest('[data-sca-test]');
+  if (!del && !test) return;
+  scaReadForm();
+  if (del) {
+    const id = del.dataset.scaDel;
+    const a = _scaCfg.accounts.find(x => x.id === id);
+    const inSteps = _scaCfg.steps.some(s => s.account_id === id);
+    if (!confirm(`Remove ${a?.name || 'this account'}${inSteps ? ' and its call order steps' : ''}?`)) return;
+    _scaCfg.accounts = _scaCfg.accounts.filter(x => x.id !== id);
+    _scaCfg.steps = _scaCfg.steps.filter(s => s.account_id !== id);
+    scaRenderAccounts(); scaRenderSteps();
+    return;
+  }
+  const a = _scaCfg.accounts.find(x => x.id === test.dataset.scaTest);
+  clearError('sca-error');
+  const _save = beginSave(test, 'Sending…');
+  try {
+    await api('POST', '/api/settings/scada-alarms/test', { user_key: a.user_key, device: a.device, token: el('sca-token').value.trim() });
+    showToast(`Test sent to ${a.name || 'account'}`, 'success');
+  } catch (err) {
+    showError('sca-error', `Test to ${a.name || 'account'} failed: ${err.message}`);
+  } finally { _save(); }
+});
+el('sca-steps').addEventListener('click', e => {
+  const up = e.target.closest('[data-sca-up]'), down = e.target.closest('[data-sca-down]'), rm = e.target.closest('[data-sca-rm]');
+  if (!up && !down && !rm) return;
+  scaReadForm();
+  const s = _scaCfg.steps;
+  if (rm) s.splice(Number(rm.dataset.scaRm), 1);
+  else {
+    const i = Number((up || down).dataset[up ? 'scaUp' : 'scaDown']), j = up ? i - 1 : i + 1;
+    if (j < 0 || j >= s.length) return;
+    // Waits stay with their position ("step 2 waits 5 min"); only the people move
+    [s[i].account_id, s[j].account_id] = [s[j].account_id, s[i].account_id];
+  }
+  if (s[1] && (s[1].wait_min === '' || s[1].wait_min == null)) s[1].wait_min = 5;
+  scaRenderSteps();
+});
+// Names typed in the accounts list show up in the call order dropdowns
+el('sca-accounts').addEventListener('change', () => { scaReadForm(); scaRenderSteps(); });
+
+el('sca-save-btn').addEventListener('click', async () => {
+  clearError('sca-error');
+  scaReadForm();
+  const body = {
+    enabled: el('sca-enabled').checked,
+    token: el('sca-token').disabled ? '' : el('sca-token').value.trim(),
+    app_url: el('sca-app-url').value.trim(),
+    accounts: _scaCfg.accounts,
+    steps: _scaCfg.steps.map((s, i) => ({ account_id: s.account_id, wait_min: i === 0 ? 0 : s.wait_min })),
+    repeat_min: el('sca-repeat').value === '' ? 0 : Number(el('sca-repeat').value),
+    comm_enabled: el('sca-comm-enabled').checked,
+    comm_min: el('sca-comm-min').value === '' ? 15 : Number(el('sca-comm-min').value),
+  };
+  if (body.enabled && !_scaCfg.token_set && !body.token) return showError('sca-error', 'Enter the Pushover app token before turning alarms on.');
+  if (body.enabled && !body.steps.length) return showError('sca-error', 'Add at least one call order step before turning alarms on.');
+  const _save = beginSave(el('sca-save-btn'));
+  try {
+    _scaCfg = await api('PUT', '/api/settings/scada-alarms', body);
+    showToast('SCADA alarm settings saved', 'success');
+    initScadaAlarmSettingsPanel();
+  } catch (err) {
+    showError('sca-error', err.message);
+  } finally { _save(); }
+});
+
+// ── Settings → Summary Settings ──
+const SUM_KEYS = ['totalizer_tol_pct', 'totalizer_min_af', 'totalizer_max_days', 'gauge_jump_ft', 'order_tol_cfs', 'order_tol_pct', 'snapshot_time'];
+let _sumDefaults = null;
+function sumFill(v) { SUM_KEYS.forEach(k => { el('sum-' + k).value = v[k] ?? ''; }); }
+async function initSummarySettingsPanel() {
+  const msg = el('sum-settings-msg');
+  el('sum-settings-form').classList.add('hidden');
+  msg.textContent = 'Loading…'; msg.classList.remove('hidden');
+  try {
+    const r = await api('GET', '/api/settings/summary');
+    _sumDefaults = r.defaults;
+    Object.entries(r.limits || {}).forEach(([k, [lo, hi]]) => { el('sum-' + k).min = lo; el('sum-' + k).max = hi; });
+    sumFill(r.settings);
+    msg.classList.add('hidden');
+    el('sum-settings-form').classList.remove('hidden');
+  } catch {
+    msg.textContent = 'Failed to load.';
+  }
+}
+el('sum-settings-defaults-btn').addEventListener('click', () => {
+  if (!_sumDefaults) return;
+  sumFill(_sumDefaults);
+  showToast('Defaults filled in — tap Save to keep them');
+});
+el('sum-settings-save-btn').addEventListener('click', async () => {
+  const body = {};
+  SUM_KEYS.forEach(k => { body[k] = k === 'snapshot_time' ? el('sum-' + k).value : el('sum-' + k).value.trim(); });
+  const _save = beginSave(el('sum-settings-save-btn'));
+  try {
+    await api('PUT', '/api/settings/summary', body);
+    showToast('Summary settings saved', 'success');
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    _save();
+  }
+});
 
 // ── Vehicles Panel ────────────────────────────────────────────────────────────
 function updateReportsMonthLabel() {
@@ -13258,6 +15238,17 @@ document.addEventListener('click', e => {
 });
 el('canal-month-ms-all').addEventListener('click',  () => canalMonthlySetAll(true));
 el('canal-month-ms-none').addEventListener('click', () => canalMonthlySetAll(false));
+// "If Read": exactly the ones with a reading in the selected month (1st to last day)
+el('canal-month-ms-read').addEventListener('click', () => {
+  canalMonthlyStructs.forEach(s => {
+    const id = String(s.structure_id);
+    if (s.read_in_month) canalMonthlySelected.add(id); else canalMonthlySelected.delete(id);
+  });
+  canalMonthlySave();
+  updateCanalMonthlyBtn();
+  scheduleCanalMonthly();
+  if (!canalMonthlyStructs.some(s => s.read_in_month)) showToast('No turnouts read this month', 'info');
+});
 el('canal-month-ms-options').addEventListener('change', e => {
   const cb = e.target.closest('input[type=checkbox]');
   if (!cb) return;
@@ -13291,7 +15282,9 @@ function canalMonthlyNoteHtml(data, canEdit) {
     <strong>Adjusted Midnight Reading</strong> is the meter at the midnight that ends each day, read off a
     straight line between the readings either side, so AF / Day is the water used that day, midnight to
     midnight. CFS / Day is AF / Day &divide; 1.9835.
-    The first row (${escHtml(fmtDate(data.start))}) is the starting point and is not in the totals.
+    The first row (${escHtml(fmtDate(data.start))}) is the starting point and the last row of a finished
+    month is the 1st of the next month, for reference; neither is in the totals. The line under Total is
+    the meter at 0000 on the 1st and at 2400 on the last day, and the AF between them.
     Greyed rows had no reading. <span class="cm-est">&asymp;</span> marks a day the meter moved with no
     reading; &mdash; means waiting for the next reading.
     ${canEdit ? 'Tap an Observed Reading to correct it.' : ''}
@@ -13302,11 +15295,18 @@ function canalMonthlyNoteHtml(data, canEdit) {
 function canalMonthlyRowNote(r) {
   return [
     r.start ? 'Starting point (not in totals)' : '',
+    r.next ? 'Next month (not in totals)' : '',
     r.corrected ? `Reading corrected from ${r.observed_original ?? 'blank'}` : '',
     r.estimated ? 'Estimated: meter moved with no reading' : '',
     !r.start && r.pending ? 'Waiting for the next reading' : '',
     r.notes,
   ].filter(Boolean).join(' - ');
+}
+
+// "0000 11/1 – 2400 11/30". Mirrors canalMonthlySpanLabel() in server.js.
+function canalMonthlySpanLabel(span) {
+  const md = d => (d ? `${+d.slice(5, 7)}/${+d.slice(8, 10)}` : '?');
+  return `0000 ${md(span?.from)} – 2400 ${md(span?.to)}`;
 }
 
 function canalMonthlyCardHtml(s, data, canEdit) {
@@ -13323,7 +15323,7 @@ function canalMonthlyCardHtml(s, data, canEdit) {
       ? '<span class="cm-pending" title="Waiting for the next reading">&mdash;</span>'
       : cmReading(r.midnight);
     const est = r.estimated ? '<span class="cm-est" title="The meter moved on a day with no reading">&asymp;</span>' : '';
-    const cls = [r.carried ? 'cm-carried' : '', r.start ? 'cm-start' : ''].filter(Boolean).join(' ');
+    const cls = [r.carried ? 'cm-carried' : '', r.start ? 'cm-start' : '', r.next ? 'cm-next' : ''].filter(Boolean).join(' ');
     return `<tr${cls ? ` class="${cls}"` : ''}>
       <td>${escHtml(fmtDate(r.date))}</td>
       <td>${escHtml(r.time || '')}</td>
@@ -13352,6 +15352,14 @@ function canalMonthlyCardHtml(s, data, canEdit) {
           <td class="report-num">${cmFixed(s.totals.cfs)}</td>
           <td class="report-num">${cmFixed(s.totals.af)}</td>
           <td colspan="2"></td>
+        </tr>
+        <tr class="canal-month-span">
+          <td colspan="2">${escHtml(canalMonthlySpanLabel(s.span))}</td>
+          <td class="report-num">${cmFixed(s.span?.start_value) || '&mdash;'}</td>
+          <td class="report-num">${cmFixed(s.span?.end_value) || '&mdash;'}</td>
+          <td></td>
+          <td class="report-num">${s.span?.af == null ? '&mdash;' : cmFixed(s.span.af)}</td>
+          <td colspan="2" class="cm-note">Meter at 0000 on the 1st &rarr; 2400 on the last day</td>
         </tr></tfoot>
       </table>
     </div>` : '<div class="placeholder-msg">No readings found.</div>'}
@@ -13418,6 +15426,7 @@ function openCanalAdjust(readingId, structureId, date) {
   input.placeholder = entered == null ? '' : cmReading(entered);
   el('canal-adjust-clear').disabled = !r.corrected;
   el('canal-adjust-error').classList.add('hidden');
+  el('canal-adjust-reason').value = '';
   el('canal-adjust-modal').classList.remove('hidden');
   setTimeout(() => input.focus(), 50);
 }
@@ -13429,10 +15438,13 @@ function closeCanalAdjust() {
 
 async function saveCanalAdjust(value) {
   if (!_canalAdjustTarget) return;
+  // Tracked like a History edit: a reason is required (the server checks too)
+  const note = el('canal-adjust-reason').value.trim();
+  if (!note) return showError('canal-adjust-error', 'Add a brief reason for the change.');
   const btn = value == null ? el('canal-adjust-clear') : el('canal-adjust-save');
   const done = beginSave(btn);
   try {
-    await api('PUT', `/api/canal-readings/${_canalAdjustTarget.readingId}/adjusted`, { adjusted_af: value });
+    await api('PUT', `/api/canal-readings/${_canalAdjustTarget.readingId}/adjusted`, { adjusted_af: value, note });
     closeCanalAdjust();
     showToast(value == null ? 'Correction removed' : 'Corrected reading saved', 'success');
     // The midnights either side move with it, so redraw the whole month.
@@ -13487,6 +15499,8 @@ function canalMonthlyCsv(data) {
       cmFixed(r.cfs), cmFixed(r.af), cmReading(r.flow), canalMonthlyRowNote(r),
     ].map(csvEsc).join(',')));
     lines.push(['', '', '', 'Total', cmFixed(s.totals.cfs), cmFixed(s.totals.af), '', ''].join(','));
+    lines.push([canalMonthlySpanLabel(s.span), '', cmFixed(s.span?.start_value), cmFixed(s.span?.end_value), '',
+      cmFixed(s.span?.af), '', 'Meter at 0000 on the 1st to 2400 on the last day'].map(csvEsc).join(','));
   });
   return lines.join('\r\n');
 }
@@ -13519,7 +15533,7 @@ function buildCanalMonthlyPdfHtml(data) {
   const foot = `<div class="cmp-foot">
     <div>Adjusted Midnight Reading: the meter at the midnight that ends each day, from the readings either side.</div>
     <div>AF / Day: water used that day, midnight to midnight. CFS / Day = AF / Day &divide; 1.9835.</div>
-    <div>First row (${escHtml(fmtDate(data.start))}): starting point, not in the totals. Grey: no reading.
+    <div>First row (${escHtml(fmtDate(data.start))}) and the 1st of next month at the bottom: not in the totals. Grey: no reading.
       Underlined: reading corrected by a supervisor. &asymp;: meter moved with no reading. &mdash;: waiting for the next reading.</div>
   </div>`;
   return data.structures.map((s, i) => `
@@ -13533,7 +15547,7 @@ function buildCanalMonthlyPdfHtml(data) {
         <th class="num">CFS / Day</th><th class="num">AF / Day</th><th class="num">Flow Rate</th><th>Note</th>
       </tr></thead>
       <tbody>${s.rows.map(r => `
-        <tr class="${[r.carried ? 'carried' : '', r.start ? 'start' : ''].join(' ').trim()}">
+        <tr class="${[r.carried ? 'carried' : '', r.start || r.next ? 'start' : ''].join(' ').trim()}">
           <td>${escHtml(fmtDate(r.date))}</td>
           <td>${escHtml(r.time || '')}</td>
           <td class="num${r.corrected ? ' override' : ''}">${cmReading(r.observed)}</td>
@@ -13541,7 +15555,7 @@ function buildCanalMonthlyPdfHtml(data) {
           <td class="num">${r.estimated ? '&asymp;' : ''}${cmFixed(r.cfs)}</td>
           <td class="num">${r.estimated ? '&asymp;' : ''}${cmFixed(r.af)}</td>
           <td class="num">${cmReading(r.flow)}</td>
-          <td class="note">${escHtml(canalMonthlyRowNote({ ...r, start: false }) || '')}</td>
+          <td class="note">${escHtml(canalMonthlyRowNote({ ...r, start: false, next: false }) || (r.next ? 'Next month' : ''))}</td>
         </tr>`).join('')}
       </tbody>
       <tfoot><tr>
@@ -13549,6 +15563,14 @@ function buildCanalMonthlyPdfHtml(data) {
         <td class="num">${cmFixed(s.totals.cfs)}</td>
         <td class="num">${cmFixed(s.totals.af)}</td>
         <td colspan="2"></td>
+      </tr>
+      <tr>
+        <td colspan="2">${escHtml(canalMonthlySpanLabel(s.span))}</td>
+        <td class="num">${cmFixed(s.span?.start_value)}</td>
+        <td class="num">${cmFixed(s.span?.end_value)}</td>
+        <td></td>
+        <td class="num">${cmFixed(s.span?.af)}</td>
+        <td colspan="2" class="note">Meter 0000 on the 1st to 2400 on the last day</td>
       </tr></tfoot>
     </table>`).join('');
 }
@@ -13943,6 +15965,17 @@ el('export-csv-btn').addEventListener('click', async () => {
     return;
   }
 
+  if (exportContext === 'monthly-summary') {
+    if (!lastMonthlySummary) return;
+    await shareFile(new Blob([msCsv(lastMonthlySummary)], { type: 'text/csv' }), `MonthlySummary_${lastMonthlySummary.month}.csv`, 'Monthly Summary');
+    return;
+  }
+  if (exportContext === 'daily-summary') {
+    if (!lastDailySummary) return;
+    await shareFile(new Blob([dsCsv(lastDailySummary)], { type: 'text/csv' }), `DailySummary_${lastDailySummary.day}.csv`, 'Daily Summary');
+    return;
+  }
+
   if (exportContext === 'pp-report') {
     if (!lastPPReport) return;
     await shareFile(new Blob([pprCsv(lastPPReport)], { type: 'text/csv' }), `${pprExportName(lastPPReport)}.csv`, 'Pumping Plant');
@@ -14047,6 +16080,22 @@ el('export-xlsx-btn').addEventListener('click', async () => {
       const res = await fetch(`/api/reports/vehicle-service/export?token=${token}`);
       if (!res.ok) throw new Error('Export failed');
       await shareFile(await res.blob(), 'LastService.xlsx', 'Last Service');
+      return;
+    }
+    if (exportContext === 'monthly-summary') {
+      if (!lastMonthlySummary) throw new Error('No report data to export');
+      const { token } = await api('POST', '/api/reports/download-token', {});
+      const res = await fetch(`/api/reports/monthly-summary/export?month=${lastMonthlySummary.month}&token=${token}${dsHideFlags ? '&hide_flags=1' : ''}`);
+      if (!res.ok) throw new Error('Export failed');
+      await shareFile(await res.blob(), `MonthlySummary_${lastMonthlySummary.month}.xlsx`, 'Monthly Summary');
+      return;
+    }
+    if (exportContext === 'daily-summary') {
+      if (!lastDailySummary) throw new Error('No report data to export');
+      const { token } = await api('POST', '/api/reports/download-token', {});
+      const res = await fetch(`/api/reports/daily-summary/export?date=${lastDailySummary.day}&token=${token}${dsHideFlags ? '&hide_flags=1' : ''}`);
+      if (!res.ok) throw new Error('Export failed');
+      await shareFile(await res.blob(), `DailySummary_${lastDailySummary.day}.xlsx`, 'Daily Summary');
       return;
     }
     if (exportContext === 'pp-report') {
@@ -14353,6 +16402,12 @@ el('export-pdf-btn').addEventListener('click', async () => {
       const card = el('report-output').querySelector('.report-card');
       if (!card) throw new Error('No report to export');
       await sharePdfFromHtml(card.outerHTML, REPORT_PDF_CSS, 'LastService', 'Last Service');
+    } else if (exportContext === 'monthly-summary') {
+      if (!lastMonthlySummary) throw new Error('No report to export');
+      await sharePdfFromHtml(buildMonthlySummaryPdfHtml(lastMonthlySummary), DS_PDF_CSS, `MonthlySummary_${lastMonthlySummary.month}`, 'Monthly Summary');
+    } else if (exportContext === 'daily-summary') {
+      if (!lastDailySummary) throw new Error('No report to export');
+      await sharePdfFromHtml(buildDailySummaryPdfHtml(lastDailySummary), DS_PDF_CSS, `DailySummary_${lastDailySummary.day}`, 'Daily Summary');
     } else if (exportContext === 'pp-report') {
       if (!lastPPReport) throw new Error('No report to export');
       await sharePdfFromHtml(await buildPPReportPdfHtml(lastPPReport), PPR_PDF_CSS, pprExportName(lastPPReport), 'Pumping Plant');
@@ -15594,7 +17649,17 @@ el('cc-split-variant').addEventListener('click', e => {
   renderCCSplitResult();
 });
 
+// Who the request email goes to (Settings → Time Off Settings). Fetched when the
+// panel opens so the mail app can be opened straight from the Send tap.
+let _timeOffRecipients = null;
+async function loadTimeOffRecipients() {
+  try { _timeOffRecipients = (await api('GET', '/api/time-off/recipients')).emails || []; }
+  catch { /* offline: keep what we had */ }
+  return _timeOffRecipients;
+}
+
 function initTimeOffPanel() {
+  loadTimeOffRecipients();
   const today = new Date().toLocaleDateString('en-CA');
   torRanges = [];
   el('tor-start').value  = today;
@@ -15646,6 +17711,7 @@ function renderTorRanges() {
     listEl.classList.add('hidden');
     listEl.innerHTML = '';
     el('tor-submit-btn').disabled = true;
+    el('tor-send-hint').classList.remove('hidden');
     return;
   }
   listEl.classList.remove('hidden');
@@ -15666,6 +17732,7 @@ function renderTorRanges() {
     });
   });
   el('tor-submit-btn').disabled = false;
+  el('tor-send-hint').classList.add('hidden');
 }
 
 document.querySelectorAll('[data-hr-panel]').forEach(btn => {
@@ -15683,7 +17750,7 @@ el('tor-start').addEventListener('change', () => {
 
 el('tor-add-range-btn').addEventListener('click', addTorRange);
 
-el('tor-submit-btn').addEventListener('click', () => {
+el('tor-submit-btn').addEventListener('click', async () => {
   const notes    = el('tor-notes').value.trim();
   const errEl    = el('tor-error');
   errEl.classList.add('hidden');
@@ -15709,7 +17776,12 @@ el('tor-submit-btn').addEventListener('click', () => {
 
   if (notes) body += `Notes:\n${notes}\n`;
 
-  const to = 'syoder@kcwa.com,mansolabehere@kcwa.com';
+  // Recipients come from Settings → Time Off Settings. If none are set the
+  // email still opens, with the To line left for the sender to fill in.
+  const emails = _timeOffRecipients ?? await loadTimeOffRecipients() ?? [];
+  if (!emails.length) showToast('No time off recipients set — add them in the email, or ask a supervisor to pick them in Settings', 'warn');
+  // ", " between addresses (space sent as %20) so the To line reads cleanly
+  const to = emails.filter(e => /^[^\s,?&#]+@[^\s,?&#]+$/.test(e)).join(',%20');
   window.location.href = `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 });
 

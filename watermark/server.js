@@ -1,4 +1,7 @@
 require('dotenv').config();
+// Prefer IPv4 when a host name has both: a server whose IPv6 route doesn't
+// actually work otherwise stalls on outbound HTTPS (e.g. Pushover) until timeout.
+require('dns').setDefaultResultOrder('ipv4first');
 const express      = require('express');
 const { Pool }     = require('pg');
 const bcrypt       = require('bcryptjs');
@@ -151,6 +154,9 @@ async function scadaGetHistory(tagPath, rangeOpts) {
   const qApi = getInfluxQuery();
   if (!qApi) throw new Error('InfluxDB not configured');
   const isStatus = /\.(Run|Fail|Enable)$/.test(tagPath);
+  // Status bits: max (any "on" in the window shows). Skid.Seq is a step number,
+  // so averaging would invent steps in between — take the window's last value.
+  const aggFn = isStatus ? 'max' : /\.Skid\.Seq$/.test(tagPath) ? 'last' : 'mean';
   let rangeClause, every;
   if (typeof rangeOpts === 'object') {
     const s = new Date(rangeOpts.start); const e = new Date(rangeOpts.end);
@@ -166,7 +172,7 @@ async function scadaGetHistory(tagPath, rangeOpts) {
     from(bucket: "${INFLUX_BUCKET}")
       |> ${rangeClause}
       |> filter(fn: (r) => r._measurement == "plc_tags" and r.tag == "${tagPath}" and r._field == "value")
-      |> aggregateWindow(every: ${every}, fn: ${isStatus ? 'max' : 'mean'}, createEmpty: false)`;
+      |> aggregateWindow(every: ${every}, fn: ${aggFn}, createEmpty: false)`;
   const points = [];
   for await (const { values, tableMeta } of qApi.iterateRows(flux)) {
     const row = tableMeta.toObject(values);
@@ -525,6 +531,10 @@ const pool = new Pool({
   connectionTimeoutMillis: 5000,
   max: 10,
 });
+// An idle connection dropping (Postgres restarted, network blip) emits 'error'
+// on the pool; without a listener that crashes the whole server — including the
+// SCADA alarm monitor. The pool discards that client and reconnects on demand.
+pool.on('error', err => console.error('PostgreSQL idle connection error:', err.message));
 
 // Reading timestamps are stored as DATE + TIME WITHOUT TIME ZONE (Pacific local
 // time). Set session timezone on every connection so PostgreSQL interprets those
@@ -569,6 +579,36 @@ pool.query(`ALTER TABLE canal_structures ADD COLUMN IF NOT EXISTS sort_order INT
 // totalizer can be fixed without rewriting what the operator recorded.
 pool.query(`ALTER TABLE readings_canal ADD COLUMN IF NOT EXISTS adjusted_af NUMERIC`)
   .catch(err => console.error('Migration error (canal adjusted_af):', err.message));
+// Who last edited a canal reading and when (set by the server, never the
+// request), and adjusted_note: every edit's previous values and reason, appended.
+pool.query(`ALTER TABLE readings_canal
+  ADD COLUMN IF NOT EXISTS adjusted_by   TEXT,
+  ADD COLUMN IF NOT EXISTS adjusted_date DATE,
+  ADD COLUMN IF NOT EXISTS adjusted_time TIME,
+  ADD COLUMN IF NOT EXISTS adjusted_note TEXT`)
+  .catch(err => console.error('Migration error (canal adjusted_by/date/time/note):', err.message));
+
+// Wells PM (Procedure A-45 Well Site Electrical Maintenance): one record per
+// well, so pm_records gets the well and the closing meter. building also holds
+// the well's common name so the generic PM history lists still read it.
+pool.query(`ALTER TABLE pm_records
+  ADD COLUMN IF NOT EXISTS well_id       INTEGER REFERENCES wells(well_id),
+  ADD COLUMN IF NOT EXISTS closing_meter NUMERIC`)
+  .catch(err => console.error('Migration error (pm_records well_id/closing_meter):', err.message));
+
+// Dirt Work map: what was drawn (GeoJSON Point or Polygon; gps_lat/gps_lon keep
+// the point / outline centre for older screens), severity, when and by whom it
+// was seen, who marked it repaired, and client_id so an entry saved offline and
+// sent twice is only stored once.
+pool.query(`ALTER TABLE dirt_work_issues
+  ADD COLUMN IF NOT EXISTS client_id     UUID,
+  ADD COLUMN IF NOT EXISTS severity      TEXT,
+  ADD COLUMN IF NOT EXISTS reported_time TIME,
+  ADD COLUMN IF NOT EXISTS reported_by   TEXT,
+  ADD COLUMN IF NOT EXISTS geometry      JSONB,
+  ADD COLUMN IF NOT EXISTS resolved_by   TEXT`)
+  .then(() => pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS dirt_work_issues_client_id_key ON dirt_work_issues (client_id)`))
+  .catch(err => console.error('Migration error (dirt_work_issues map columns):', err.message));
 
 pool.query(`ALTER TABLE maintenance_vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'`)
   .catch(err => console.error('Migration error (mv_status):', err.message));
@@ -1591,6 +1631,78 @@ app.get('/api/pp-site-data', requireAuth, async (req, res) => {
 });
 
 // ── Pumping Plant — Batch Save ────────────────────────────────────────────────
+// Checked before a Pumping Plant save (the screen asks "Save Anyway / Edit
+// Readings" if anything comes back). Same checks as the Pumping Plant report:
+//  - went backwards from the reading before (or above the reading after, when
+//    entered for an earlier time)
+//  - an hour meter gained more hours than have passed since the last reading
+//  - a kWh meter far above anything it has used recently: more than
+//    PP_CHECK_KWH_FACTOR × its highest use per day over its last ~40 readings
+//    (needs 4+ reading periods). Against the highest, not the typical, so a
+//    plant starting up after sitting idle isn't flagged — a slipped digit is.
+// Read-only. Table/column names come from PP_METERS, never the request.
+const PP_CHECK_KWH_FACTOR = 3;
+app.post('/api/readings/pumping-plant/check', requireAuth, async (req, res) => {
+  const { reading_date, reading_time } = req.body || {};
+  const list = Array.isArray(req.body?.readings) ? req.body.readings.slice(0, 200) : [];
+  if (!isValidIsoDate(String(reading_date || '')) || !/^\d{2}:\d{2}/.test(String(reading_time || '')))
+    return res.status(400).json({ error: 'Date and time are required' });
+  const ts = `${reading_date}T${String(reading_time).slice(0, 5)}:00`;
+  const t = ppMs(ts);
+  const when = ms => { const x = ppIso(ms); return `${+x.slice(5, 7)}/${+x.slice(8, 10)} ${x.slice(11, 16)}`; };
+  const fmt = (v, unit) => Number(v).toLocaleString('en-US', { maximumFractionDigits: unit === 'kWh' ? 0 : 1 });
+  const issues = [];
+  try {
+    for (const r of list) {
+      const m = PP_METERS[r?.type];
+      const v = Number(r?.value);
+      if (!m || r.id == null || !Number.isFinite(v)) continue;
+      const { rows } = await pool.query(`
+        (SELECT to_char(reading_date + COALESCE(reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS') AS ts, ${m.col} AS v
+           FROM ${m.table} WHERE ${m.fk}::text = $1::text AND ${m.col} IS NOT NULL
+             AND (reading_date + COALESCE(reading_time, TIME '00:00')) < $2::timestamp
+           ORDER BY reading_date DESC, reading_time DESC NULLS LAST LIMIT 40)
+        UNION ALL
+        (SELECT to_char(reading_date + COALESCE(reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS'), ${m.col}
+           FROM ${m.table} WHERE ${m.fk}::text = $1::text AND ${m.col} IS NOT NULL
+             AND (reading_date + COALESCE(reading_time, TIME '00:00')) > $2::timestamp
+           ORDER BY reading_date, reading_time NULLS LAST LIMIT 1)`, [String(r.id), ts.replace('T', ' ')]);
+      const pts = rows.map(x => ({ t: ppMs(x.ts), v: Number(x.v) })).sort((a, b) => a.t - b.t);
+      const before = pts.filter(p => p.t < t), after = pts.find(p => p.t > t);
+      const prev = before[before.length - 1];
+      const out = [];
+      if (prev && v < prev.v - 1e-6) {
+        out.push(`Went backwards: ${fmt(v, m.unit)} is lower than the last reading, ${fmt(prev.v, m.unit)} ${m.unit} on ${when(prev.t)}.`);
+      } else if (after && v > after.v + 1e-6) {
+        out.push(`Higher than the next reading after it, ${fmt(after.v, m.unit)} ${m.unit} on ${when(after.t)}.`);
+      } else if (prev && t - prev.t >= PP_RATE_MIN_GAP_MS) {
+        const gained = v - prev.v, hours = (t - prev.t) / 3600000, rate = gained / (hours / 24);
+        if (m.unit === 'hrs' && gained > hours + 0.5) {
+          out.push(`Up ${fmt(gained, 'hrs')} hrs, but only ${fmt(hours, 'hrs')} hours have passed since the last reading (${fmt(prev.v, 'hrs')} on ${when(prev.t)}).`);
+        } else if (m.unit === 'kWh') {
+          // Highest use per day over the meter's own recent periods
+          const kept = [];
+          for (const p of before) {
+            if (kept.length && p.t - kept[kept.length - 1].t < PP_RATE_MIN_GAP_MS) { kept[kept.length - 1] = p; continue; }
+            kept.push(p);
+          }
+          const rates = [];
+          for (let i = 1; i < kept.length; i++) {
+            const d = (kept[i].t - kept[i - 1].t) / 86400000, x = (kept[i].v - kept[i - 1].v) / d;
+            if (x > 0) rates.push(x);
+          }
+          const most = rates.length >= 4 ? Math.max(...rates) : null;
+          if (most && rate > PP_CHECK_KWH_FACTOR * most && gained > 100) {
+            out.push(`Up ${fmt(gained, 'kWh')} kWh since the last reading (${fmt(prev.v, 'kWh')}) — about ${fmt(rate, 'kWh')} kWh/day, more than ${PP_CHECK_KWH_FACTOR}× the most it has used in a day recently (${fmt(most, 'kWh')} kWh/day).`);
+          }
+        }
+      }
+      out.forEach(text => issues.push({ type: r.type, id: String(r.id), text }));
+    }
+    res.json({ issues });
+  } catch (err) { handleErr(res, err); }
+});
+
 app.post('/api/readings/pumping-plant', requireAuth, async (req, res) => {
   const {
     reading_date, reading_time,
@@ -2959,10 +3071,15 @@ app.get('/api/history', requireAuth, async (req, res) => {
          ORDER BY reading_date DESC, reading_time DESC LIMIT $2`, [id, LIMIT]));
     } else if (type === 'canal') {
       ({ rows } = await pool.query(
-        `SELECT reading_id AS id, reading_date, reading_time, instantaneous_flow_cfs AS flow,
-                totalizer_reading_af AS totalizer, gate_setting, entered_by, notes
-         FROM readings_canal WHERE structure_id = $1
-         ORDER BY reading_date DESC, reading_time DESC LIMIT $2`, [id, LIMIT]));
+        `SELECT r.reading_id AS id, r.reading_date, r.reading_time, r.instantaneous_flow_cfs AS flow,
+                COALESCE(r.adjusted_af, r.totalizer_reading_af) AS totalizer, r.totalizer_reading_af, r.adjusted_af,
+                r.gate_setting, r.entered_by, r.notes,
+                COALESCE(u.full_name, r.adjusted_by) AS adjusted_by_name, r.adjusted_by,
+                to_char(r.adjusted_date, 'YYYY-MM-DD') AS adjusted_date, to_char(r.adjusted_time, 'HH24:MI') AS adjusted_time,
+                r.adjusted_note
+         FROM readings_canal r LEFT JOIN users u ON u.username = r.adjusted_by
+         WHERE r.structure_id = $1
+         ORDER BY r.reading_date DESC, r.reading_time DESC LIMIT $2`, [id, LIMIT]));
     } else if (type === 'vehicle') {
       ({ rows } = await pool.query(
         `SELECT reading_id AS id, reading_date, reading_time, odometer_miles, engine_hours, entered_by, notes
@@ -3673,6 +3790,204 @@ app.patch('/api/dirt-work-issues/:id', requireAuth, async (req, res) => {
         gps_lat != null && gps_lon != null,
         gps_lat != null ? parseFloat(gps_lat) : null,
         gps_lon != null ? parseFloat(gps_lon) : null]);
+    res.json({ ok: true });
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Dirt Work (map + list) ────────────────────────────────────────────────────
+// Entries are drawn on the map as a point or an outline. Status is 'open' until
+// someone marks it repaired ('resolved'; older 'in_progress' rows count as open).
+// Anyone signed in can mark an entry repaired or change Assigned To. Editing the
+// details or deleting needs the person who entered it or supervisor level.
+const DIRT_TYPES      = ['Washout', 'Grading/Berm Work', 'Other'];
+const DIRT_SEVERITIES = ['Low', 'Medium', 'High', 'Urgent'];
+const DIRT_UUID_RE    = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// A Point, or a Polygon with one ring, in WGS84. Returns { geometry, lat, lon }
+// (the point, or the outline's average corner) or null if it isn't usable.
+function dirtGeometry(g) {
+  const okPt = c => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
+    && Math.abs(c[0]) <= 180 && Math.abs(c[1]) <= 90;
+  if (!g || typeof g !== 'object') return null;
+  if (g.type === 'Point' && okPt(g.coordinates)) {
+    const [lon, lat] = g.coordinates;
+    return { geometry: { type: 'Point', coordinates: [lon, lat] }, lat, lon };
+  }
+  if (g.type === 'Polygon' && Array.isArray(g.coordinates) && Array.isArray(g.coordinates[0])) {
+    const ring = g.coordinates[0].map(c => [Number(c?.[0]), Number(c?.[1])]);
+    if (!ring.length || ring.length > 1000 || !ring.every(okPt)) return null;
+    const first = ring[0], last = ring[ring.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) ring.push(first);
+    if (ring.length < 4) return null;                    // at least three corners
+    const corners = ring.slice(0, -1);
+    const lon = corners.reduce((t, c) => t + c[0], 0) / corners.length;
+    const lat = corners.reduce((t, c) => t + c[1], 0) / corners.length;
+    return { geometry: { type: 'Polygon', coordinates: [ring] }, lat, lon };
+  }
+  return null;
+}
+
+const DIRT_SELECT = `
+  SELECT dw.issue_id, dw.client_id, dw.pool, dw.work_type, dw.severity, dw.description, dw.location_notes,
+         to_char(dw.reported_date::date, 'YYYY-MM-DD') AS reported_date,
+         to_char(dw.reported_time, 'HH24:MI')          AS reported_time,
+         dw.reported_by, dw.entered_by, eu.full_name AS entered_by_name,
+         dw.assigned_to, dw.status,
+         to_char(dw.resolved_date::date, 'YYYY-MM-DD') AS resolved_date,
+         dw.resolved_by, ru.full_name AS resolved_by_name, dw.resolution_notes,
+         dw.geometry, dw.gps_lat, dw.gps_lon,
+         COALESCE((SELECT json_agg(json_build_object('id', a.attachment_id, 'path', a.rel_path,
+                     'name', a.original_name, 'kind', a.file_type, 'mime', a.mime_type)
+                     ORDER BY a.uploaded_at)
+                   FROM maintenance_attachments a
+                   WHERE a.table_name = 'dirt_work_issues' AND a.record_id = dw.issue_id), '[]'::json) AS photos
+  FROM dirt_work_issues dw
+  LEFT JOIN users eu ON eu.username = dw.entered_by
+  LEFT JOIN users ru ON ru.username = dw.resolved_by`;
+
+const dirtCanEdit = (user, row) => row.entered_by === user.username || SUPERVISOR_ROLES.includes(user.role);
+
+app.get('/api/dirt-work', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(`${DIRT_SELECT}
+      ORDER BY NULLIF(regexp_replace(dw.pool::text, '\\D', '', 'g'), '')::int NULLS LAST,
+               dw.reported_date DESC NULLS LAST, dw.reported_time DESC NULLS LAST, dw.issue_id DESC`);
+    res.json(rows);
+  } catch (err) { handleErr(res, err); }
+});
+
+// Create. Sent again with the same client_id (an offline save retried), the
+// existing entry comes back instead of a duplicate.
+// Required: client_id, pool (1–8) and a point or outline. Type defaults to
+// Washout, severity to Medium, date/time to now, reported by to the user.
+app.post('/api/dirt-work', requireAuth, async (req, res) => {
+  const b = req.body || {};
+  if (!DIRT_UUID_RE.test(b.client_id || '')) return res.status(400).json({ error: 'client_id required' });
+  const poolNum = parseInt(b.pool, 10);
+  if (!(poolNum >= 1 && poolNum <= 8)) return res.status(400).json({ error: 'Choose a pool (1–8)' });
+  const geo = dirtGeometry(b.geometry);
+  if (!geo) return res.status(400).json({ error: 'Mark the spot or outline the area on the map' });
+  const workType = b.work_type == null || b.work_type === '' ? 'Washout' : b.work_type;
+  if (!DIRT_TYPES.includes(workType)) return res.status(400).json({ error: 'Unknown work type' });
+  const severity = b.severity == null || b.severity === '' ? 'Medium' : b.severity;
+  if (!DIRT_SEVERITIES.includes(severity)) return res.status(400).json({ error: 'Unknown severity' });
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.reported_date || '') ? b.reported_date : null;
+  const time = /^\d{2}:\d{2}(:\d{2})?$/.test(b.reported_time || '') ? b.reported_time : null;
+  const description = typeof b.description === 'string' ? b.description.trim().slice(0, 4000) : '';
+  const reportedBy  = String(b.reported_by || req.user.full_name || req.user.username).trim().slice(0, 100);
+  try {
+    const { rows: [prev] } = await pool.query(
+      'SELECT issue_id, entered_by FROM dirt_work_issues WHERE client_id = $1', [b.client_id]);
+    if (prev) {
+      if (prev.entered_by !== req.user.username) return res.status(409).json({ error: 'Duplicate entry id' });
+      return res.json({ issue_id: prev.issue_id, existing: true });
+    }
+    const { rows } = await pool.query(`
+      INSERT INTO dirt_work_issues
+        (client_id, pool, work_type, severity, description, reported_date, reported_time, reported_by,
+         entered_by, status, geometry, gps_lat, gps_lon)
+      VALUES ($1, $2, $3, $4, $5, COALESCE($6::date, CURRENT_DATE), COALESCE($7::time, LOCALTIME(0)), $8,
+              $9, 'open', $10, $11, $12)
+      ON CONFLICT (client_id) DO NOTHING
+      RETURNING issue_id`,
+      [b.client_id, String(poolNum), workType, severity, description || null, date, time, reportedBy,
+       req.user.username, JSON.stringify(geo.geometry), geo.lat, geo.lon]);
+    if (rows[0]) return res.json({ issue_id: rows[0].issue_id });
+    const { rows: [again] } = await pool.query('SELECT issue_id FROM dirt_work_issues WHERE client_id = $1', [b.client_id]);
+    res.json({ issue_id: again.issue_id, existing: true });
+  } catch (err) { handleErr(res, err); }
+});
+
+async function dirtRow(id) {
+  const { rows } = await pool.query(`${DIRT_SELECT} WHERE dw.issue_id = $1`, [id]);
+  return rows[0] || null;
+}
+
+// Mark repaired. Anyone signed in; the note is optional. Already repaired:
+// left as it is (a retried offline repair doesn't overwrite the first).
+app.post('/api/dirt-work/:id/repair', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!(id > 0)) return res.status(400).json({ error: 'Invalid id' });
+  const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 4000) : '';
+  try {
+    const { rowCount } = await pool.query(`
+      UPDATE dirt_work_issues SET status = 'resolved', resolved_date = NOW(), resolved_by = $2,
+             resolution_notes = $3, updated_at = NOW()
+      WHERE issue_id = $1 AND status <> 'resolved'`, [id, req.user.username, notes || null]);
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    res.json({ ...row, already: rowCount === 0 });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Undo a repair: whoever marked it or supervisor level.
+app.post('/api/dirt-work/:id/reopen', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (row.resolved_by !== req.user.username && !SUPERVISOR_ROLES.includes(req.user.role)) {
+      return res.status(403).json({ error: 'Only whoever marked it repaired or a supervisor can reopen it' });
+    }
+    await pool.query(`
+      UPDATE dirt_work_issues SET status = 'open', resolved_date = NULL, resolved_by = NULL,
+             resolution_notes = NULL, updated_at = NOW()
+      WHERE issue_id = $1`, [id]);
+    res.json(await dirtRow(id));
+  } catch (err) { handleErr(res, err); }
+});
+
+// Edit. assigned_to: anyone. pool / type / severity / description: the person
+// who entered it or supervisor level.
+app.patch('/api/dirt-work/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const b = req.body || {};
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    const sets = [], vals = [];
+    const set = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+    if ('assigned_to' in b) set('assigned_to', b.assigned_to ? String(b.assigned_to).slice(0, 100) : null);
+    const detail = ['pool', 'work_type', 'severity', 'description'].some(k => k in b);
+    if (detail) {
+      if (!dirtCanEdit(req.user, row)) return res.status(403).json({ error: 'Only whoever entered it or a supervisor can change it' });
+      if ('pool' in b) {
+        const p = parseInt(b.pool, 10);
+        if (!(p >= 1 && p <= 8)) return res.status(400).json({ error: 'Choose a pool (1–8)' });
+        set('pool', String(p));
+      }
+      if ('work_type' in b) {
+        // An older entry may keep its original type; new values come from the list.
+        if (!DIRT_TYPES.includes(b.work_type) && b.work_type !== row.work_type) return res.status(400).json({ error: 'Unknown work type' });
+        set('work_type', b.work_type);
+      }
+      if ('severity' in b) {
+        if (!DIRT_SEVERITIES.includes(b.severity)) return res.status(400).json({ error: 'Unknown severity' });
+        set('severity', b.severity);
+      }
+      if ('description' in b) set('description', String(b.description || '').trim().slice(0, 4000) || null);
+    }
+    if (sets.length) {
+      vals.push(id);
+      await pool.query(`UPDATE dirt_work_issues SET ${sets.join(', ')}, updated_at = NOW() WHERE issue_id = $${vals.length}`, vals);
+    }
+    res.json(await dirtRow(id));
+  } catch (err) { handleErr(res, err); }
+});
+
+// Delete an entry and its photos: whoever entered it or supervisor level.
+app.delete('/api/dirt-work/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  try {
+    const row = await dirtRow(id);
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    if (!dirtCanEdit(req.user, row)) return res.status(403).json({ error: 'Only whoever entered it or a supervisor can delete it' });
+    const { rows: atts } = await pool.query(
+      `DELETE FROM maintenance_attachments WHERE table_name = 'dirt_work_issues' AND record_id = $1 RETURNING rel_path`, [id]);
+    await pool.query('DELETE FROM dirt_work_issues WHERE issue_id = $1', [id]);
+    for (const a of atts) {
+      try { fs.unlinkSync(path.join(UPLOADS_ROOT, a.rel_path)); } catch { /* already gone */ }
+    }
     res.json({ ok: true });
   } catch (err) { handleErr(res, err); }
 });
@@ -5041,6 +5356,780 @@ app.get('/api/reports/pumping-plant/export', async (req, res) => {
   } catch (err) { handleErr(res, err); }
 });
 
+// ── Daily Summary report ─────────────────────────────────────────────────────
+// One page per day for supervisors: canal readings, staff gauges, well readings,
+// water order vs what was read, and pumping plant hours — with anything out of
+// the ordinary flagged. The server saves a copy at 3:30 PM (the "snapshot") and
+// a final copy just after midnight; viewing the day shows the latest data with
+// anything added, changed or removed since 3:30 marked.
+//
+// Totalizer check (canal turnouts and wells): acre-feet since the previous
+// reading vs what the recorded CFS would give over that time (average of the
+// two readings' CFS × hours / 12.1). Flagged when it went backwards, or when it
+// is off by more than totalizer_tol_pct and by more than totalizer_min_af.
+//
+// The limits are set in Settings → Admin → Summary Settings (app_settings
+// 'summary_settings'); these are the defaults. Each saved copy keeps the limits
+// it was built with (data.settings), so a finished day doesn't change when the
+// limits do — until it's refreshed.
+const DS_DEFAULTS = Object.freeze({
+  totalizer_tol_pct:  25,      // totalizer vs flow: % off …
+  totalizer_min_af:   1,       // … and AF off, both needed to flag
+  totalizer_max_days: 7,       // longer gaps: flow likely changed, no estimate
+  gauge_jump_ft:      1,       // staff gauge change from previous reading
+  order_tol_cfs:      5,       // water order vs read: flag beyond max(cfs, % of order)
+  order_tol_pct:      10,
+  snapshot_time:      '15:30', // when the day's copy is saved
+});
+const DS_SETTINGS_KEY = 'summary_settings';
+// [min, max] for each number; snapshot_time is HH:MM
+const DS_LIMITS = {
+  totalizer_tol_pct: [1, 500], totalizer_min_af: [0, 1000], totalizer_max_days: [1, 60],
+  gauge_jump_ft: [0.01, 100], order_tol_cfs: [0, 1000], order_tol_pct: [0, 500],
+};
+async function dsSettings() {
+  const cfg = { ...DS_DEFAULTS };
+  try {
+    const { rows } = await pool.query('SELECT value FROM app_settings WHERE key = $1', [DS_SETTINGS_KEY]);
+    const saved = rows.length ? JSON.parse(rows[0].value) : {};
+    for (const [k, [lo, hi]] of Object.entries(DS_LIMITS)) {
+      const v = Number(saved[k]);
+      if (saved[k] != null && Number.isFinite(v) && v >= lo && v <= hi) cfg[k] = v;
+    }
+    if (/^([01]\d|2[0-3]):[0-5]\d$/.test(saved.snapshot_time || '')) cfg.snapshot_time = saved.snapshot_time;
+  } catch { /* defaults */ }
+  return cfg;
+}
+const DS_LINKS_KEY        = 'water_order_structure_links';
+
+pool.query(`
+  CREATE TABLE IF NOT EXISTS daily_summaries (
+    day          DATE PRIMARY KEY,
+    snapshot     JSONB,
+    snapshot_at  TIMESTAMPTZ,
+    final        JSONB,
+    final_at     TIMESTAMPTZ
+  )
+`).then(() => pool.query(`ALTER TABLE daily_summaries ADD COLUMN IF NOT EXISTS refreshes JSONB DEFAULT '[]'::jsonb`))
+  .catch(err => console.error('Migration error (daily_summaries):', err.message));
+
+const dsNum = v => (v == null || v === '' || isNaN(Number(v)) ? null : Number(v));
+const dsRound = (v, d = 2) => (v == null ? null : Math.round(v * 10 ** d) / 10 ** d);
+const dsTs = (date, time) => `${date}T${String(time || '00:00:00').slice(0, 8)}`;
+const dsHours = (a, b) => (Date.parse(b + 'Z') - Date.parse(a + 'Z')) / 3600000;
+function dsMd(date) {
+  const [, m, d] = String(date).split('-');
+  return `${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(m) - 1]} ${Number(d)}`;
+}
+
+// AF since the previous reading vs the AF the flow implies. Returns the row's
+// numbers plus any flags (text).
+function dsTotalizerCheck(cur, prev, cfg) {
+  const out = { af_since: null, expected_af: null, hours: null, prev_at: null, flags: [] };
+  if (cur.totalizer == null || !prev || prev.totalizer == null) return out;
+  out.prev_at = prev.ts;
+  out.hours = dsHours(prev.ts, cur.ts);
+  out.af_since = cur.totalizer - prev.totalizer;
+  if (out.af_since < -1e-6) {
+    out.flags.push(`Totalizer went backwards (${prev.totalizer.toFixed(2)} → ${cur.totalizer.toFixed(2)} AF)`);
+    return out;
+  }
+  if (!(out.hours > 0) || out.hours > cfg.totalizer_max_days * 24) return out;
+  const flows = [prev.cfs, cur.cfs].filter(v => v != null);
+  if (!flows.length) return out;
+  const cfs = flows.reduce((a, b) => a + b, 0) / flows.length;
+  out.expected_af = cfs * out.hours / 12.1;
+  const diff = out.af_since - out.expected_af;
+  if (Math.abs(diff) > cfg.totalizer_min_af && Math.abs(diff) > out.expected_af * cfg.totalizer_tol_pct / 100) {
+    out.flags.push(diff > 0
+      ? `Totalizer higher than flow suggests: ${out.af_since.toFixed(2)} AF vs ~${out.expected_af.toFixed(2)} AF expected`
+      : `Totalizer lower than flow suggests: ${out.af_since.toFixed(2)} AF vs ~${out.expected_af.toFixed(2)} AF expected`);
+  }
+  return out;
+}
+
+async function dsCanal(day, cfg) {
+  const { rows } = await pool.query(`
+    SELECT r.reading_id, r.structure_id, cs.structure_name,
+           to_char(r.reading_date, 'YYYY-MM-DD') AS d, r.reading_time::text AS t,
+           COALESCE(r.instantaneous_flow_cfs, r.derived_flow_cfs) AS cfs,
+           COALESCE(r.adjusted_af, r.totalizer_reading_af) AS totalizer,
+           (r.adjusted_af IS NOT NULL) AS corrected, r.entered_by, r.notes,
+           p.d AS pd, p.t AS pt, p.cfs AS pcfs, p.totalizer AS ptotal
+    FROM readings_canal r
+    JOIN canal_structures cs ON cs.structure_id = r.structure_id
+    LEFT JOIN LATERAL (
+      SELECT to_char(q.reading_date, 'YYYY-MM-DD') AS d, q.reading_time::text AS t,
+             COALESCE(q.instantaneous_flow_cfs, q.derived_flow_cfs) AS cfs,
+             COALESCE(q.adjusted_af, q.totalizer_reading_af) AS totalizer
+      FROM readings_canal q
+      WHERE q.structure_id = r.structure_id
+        AND COALESCE(q.adjusted_af, q.totalizer_reading_af) IS NOT NULL
+        AND (q.reading_date + COALESCE(q.reading_time, TIME '00:00'), q.reading_id)
+          < (r.reading_date + COALESCE(r.reading_time, TIME '00:00'), r.reading_id)
+      ORDER BY q.reading_date DESC, q.reading_time DESC NULLS LAST, q.reading_id DESC
+      LIMIT 1
+    ) p ON true
+    WHERE r.reading_date = $1
+    ORDER BY cs.sort_order NULLS LAST, cs.structure_name, r.reading_time NULLS LAST, r.reading_id`, [day]);
+  return rows.map(r => {
+    const cur = { ts: dsTs(r.d, r.t), cfs: dsNum(r.cfs), totalizer: dsNum(r.totalizer) };
+    const prev = r.ptotal != null ? { ts: dsTs(r.pd, r.pt), cfs: dsNum(r.pcfs), totalizer: dsNum(r.ptotal) } : null;
+    const chk = dsTotalizerCheck(cur, prev, cfg);
+    return {
+      key: `canal:${r.reading_id}`, reading_id: r.reading_id, structure_id: r.structure_id,
+      name: r.structure_name, time: r.t ? r.t.slice(0, 5) : '', cfs: cur.cfs, totalizer: cur.totalizer,
+      corrected: r.corrected, af_since: dsRound(chk.af_since), expected_af: dsRound(chk.expected_af),
+      prev_at: chk.prev_at, hours: dsRound(chk.hours, 1), entered_by: r.entered_by || '', notes: r.notes || '',
+      flags: chk.flags,
+    };
+  });
+}
+
+async function dsWells(day, cfg) {
+  const { rows } = await pool.query(`
+    SELECT r.reading_id, r.well_id, w.common_name, w.area,
+           to_char(r.reading_date, 'YYYY-MM-DD') AS d, r.reading_time::text AS t, r.on_off,
+           r.flow_cfs AS cfs, r.totalizer, r.entered_by, r.notes,
+           p.d AS pd, p.t AS pt, p.cfs AS pcfs, p.totalizer AS ptotal
+    FROM readings_well r
+    JOIN wells w ON w.well_id = r.well_id
+    LEFT JOIN LATERAL (
+      SELECT to_char(q.reading_date, 'YYYY-MM-DD') AS d, q.reading_time::text AS t,
+             q.flow_cfs AS cfs, q.totalizer
+      FROM readings_well q
+      WHERE q.well_id = r.well_id AND q.totalizer IS NOT NULL
+        AND (q.reading_date + COALESCE(q.reading_time, TIME '00:00'), q.reading_id)
+          < (r.reading_date + COALESCE(r.reading_time, TIME '00:00'), r.reading_id)
+      ORDER BY q.reading_date DESC, q.reading_time DESC NULLS LAST, q.reading_id DESC
+      LIMIT 1
+    ) p ON true
+    WHERE r.reading_date = $1
+    ORDER BY w.area NULLS LAST, w.common_name, r.reading_time NULLS LAST, r.reading_id`, [day]);
+  return rows.map(r => {
+    const cur = { ts: dsTs(r.d, r.t), cfs: dsNum(r.cfs), totalizer: dsNum(r.totalizer) };
+    const prev = r.ptotal != null ? { ts: dsTs(r.pd, r.pt), cfs: dsNum(r.pcfs), totalizer: dsNum(r.ptotal) } : null;
+    const chk = dsTotalizerCheck(cur, prev, cfg);
+    return {
+      key: `well:${r.reading_id}`, reading_id: r.reading_id, well_id: r.well_id,
+      name: r.common_name, area: r.area || '', time: r.t ? r.t.slice(0, 5) : '', on_off: r.on_off || '',
+      cfs: cur.cfs, totalizer: cur.totalizer, af_since: dsRound(chk.af_since), expected_af: dsRound(chk.expected_af),
+      prev_at: chk.prev_at, hours: dsRound(chk.hours, 1), entered_by: r.entered_by || '', notes: r.notes || '',
+      flags: chk.flags,
+    };
+  });
+}
+
+async function dsGauges(day, cfg) {
+  const { rows } = await pool.query(`
+    SELECT g.reading_id, g.pond_id, g.outlet_id,
+           COALESCE(p.name, o.name) AS name, COALESCE(pl.name, ol.name) AS location,
+           COALESCE(p.max_gauge, o.max_gauge) AS max_gauge,
+           g.reading_time::text AS t, g.level_ft, g.entered_by, g.notes,
+           to_char(prev.reading_date, 'YYYY-MM-DD') AS pd, prev.level_ft AS plevel
+    FROM readings_staff_gauge g
+    LEFT JOIN ponds p          ON p.pond_id = g.pond_id
+    LEFT JOIN pond_locations pl ON pl.location_id = p.location_id
+    LEFT JOIN river_outlets o  ON o.outlet_id = g.outlet_id
+    LEFT JOIN pond_locations ol ON ol.location_id = o.location_id
+    LEFT JOIN LATERAL (
+      SELECT q.reading_date, q.level_ft FROM readings_staff_gauge q
+      WHERE (q.pond_id = g.pond_id OR q.outlet_id = g.outlet_id)
+        AND (q.reading_date + COALESCE(q.reading_time, TIME '00:00'), q.reading_id)
+          < (g.reading_date + COALESCE(g.reading_time, TIME '00:00'), g.reading_id)
+      ORDER BY q.reading_date DESC, q.reading_time DESC NULLS LAST, q.reading_id DESC
+      LIMIT 1
+    ) prev ON true
+    WHERE g.reading_date = $1
+    ORDER BY COALESCE(pl.sort_order, ol.sort_order) NULLS LAST, COALESCE(p.sort_order, o.sort_order) NULLS LAST,
+             name, g.reading_time NULLS LAST`, [day]);
+  return rows.map(r => {
+    const level = dsNum(r.level_ft), prevLevel = dsNum(r.plevel), max = dsNum(r.max_gauge);
+    const change = level != null && prevLevel != null ? level - prevLevel : null;
+    const flags = [];
+    if (level != null && max != null && level > max) flags.push(`Above max gauge (${level.toFixed(2)} > ${max.toFixed(2)} ft)`);
+    if (change != null && Math.abs(change) > cfg.gauge_jump_ft)
+      flags.push(`Changed ${change > 0 ? '+' : ''}${change.toFixed(2)} ft since ${dsMd(r.pd)}`);
+    return {
+      key: `gauge:${r.reading_id}`, reading_id: r.reading_id, name: r.name || '?', location: r.location || '',
+      time: r.t ? r.t.slice(0, 5) : '', level, prev_level: prevLevel, prev_date: r.pd, change: dsRound(change),
+      max_gauge: max, entered_by: r.entered_by || '', notes: r.notes || '', flags,
+    };
+  });
+}
+
+async function dsLinks() {
+  const { rows } = await pool.query('SELECT value FROM app_settings WHERE key = $1', [DS_LINKS_KEY]);
+  try {
+    const v = rows.length ? JSON.parse(rows[0].value) : {};
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+}
+
+// Ordered CFS (that day's water order) vs the CFS read that day at the canal
+// structures each order line is linked to (latest reading of the day per
+// structure, summed). Lines are linked in the report (supervisors).
+async function dsWaterOrder(day, canal, cfg) {
+  const { rows: [order] } = await pool.query(
+    `SELECT order_id FROM water_orders WHERE order_date = $1`, [day]);
+  const links = await dsLinks();
+  if (!order) return { has_order: false, lines: [] };
+  const { rows } = await pool.query(
+    `SELECT section, line_key, cfs, time_of_change, comments FROM water_order_lines WHERE order_id = $1`, [order.order_id]);
+  const byKey = new Map(rows.map(r => [`${r.section}:${r.line_key}`, r]));
+  const latest = new Map();   // structure_id → latest canal row that day
+  for (const c of canal) latest.set(c.structure_id, c);   // canal rows are in time order
+  const { rows: names } = await pool.query('SELECT structure_id, structure_name FROM canal_structures');
+  const nameOf = new Map(names.map(n => [n.structure_id, n.structure_name]));
+  const lines = [];
+  for (const [section, defs] of Object.entries(WATER_ORDER_SECTIONS)) {
+    for (const def of defs) {
+      if (def.computed) continue;
+      const lk = `${section}:${def.key}`;
+      const r = byKey.get(lk);
+      const ordered = r ? dsNum(r.cfs) : null;
+      const ids = (links[lk] || []).map(Number);
+      // Only lines on that day's order (a CFS entered — 0 counts: ordered off)
+      if (ordered == null) continue;
+      const reads = ids.map(id => ({ id, name: nameOf.get(id) || `#${id}`, row: latest.get(id) }));
+      const readCfs = reads.filter(x => x.row && x.row.cfs != null);
+      const actual = readCfs.length ? readCfs.reduce((s, x) => s + x.row.cfs, 0) : null;
+      const flags = [];
+      if (!ids.length) {
+        // not linked — shown, not flagged
+      } else if (!readCfs.length) {
+        if ((ordered || 0) > 0) flags.push('Ordered but not read today');
+      } else {
+        const diff = actual - (ordered || 0);
+        if (Math.abs(diff) > Math.max(cfg.order_tol_cfs, Math.abs(ordered || 0) * cfg.order_tol_pct / 100))
+          flags.push(`Read ${actual.toFixed(1)} cfs vs ${(ordered || 0).toFixed(1)} ordered (${diff > 0 ? '+' : ''}${diff.toFixed(1)})`);
+      }
+      lines.push({
+        key: `order:${lk}`, line: lk, section, label: def.label, ordered,
+        time_of_change: r?.time_of_change || '', linked: ids.length > 0,
+        structures: reads.map(x => ({ name: x.name, cfs: x.row?.cfs ?? null, time: x.row?.time || '' })),
+        actual: dsRound(actual, 1), diff: actual != null ? dsRound(actual - (ordered || 0), 1) : null, flags,
+      });
+    }
+  }
+  return { has_order: true, lines };
+}
+
+// Pump hours run that day at each plant, plus the Pumping Plant report's meter
+// checks (went backwards, over 24 h/day, unusually high) for that day.
+async function dsPlants(day) {
+  const { rows: sites } = await pool.query(`
+    SELECT DISTINCT s.site_id::text AS site_id, s.site_name::text AS site_name
+    FROM pump_positions pp JOIN sites s ON s.site_id::text = pp.site_id::text
+    WHERE COALESCE(s.site_name, '') !~* 'service.?truck'`);
+  const out = [];
+  for (const s of sites) {
+    try {
+      const r = await buildPumpingPlantReport({ siteId: s.site_id }, { range: 'custom', start: day, end: day });
+      if (!r || r.error || r.notFound) continue;
+      const pumps = r.equipment.filter(e => e.type === 'pump');
+      const issues = r.equipment.flatMap(e => e.issues.filter(i => i.kind !== 'stale').map(i => `${e.label}: ${i.text}`));
+      out.push({
+        key: `plant:${s.site_id}`, name: String(s.site_name).replace('Site', 'Plant'),
+        pump_hours: dsRound(r.pump_hours_total, 1),
+        pumps_run: pumps.filter(e => (e.total || 0) > 0.05).length, pumps: pumps.length,
+        readings: r.equipment.reduce((n, e) => n + (e.readings || 0), 0),
+        flags: issues,
+      });
+    } catch (err) {
+      console.error('Daily summary plant', s.site_id, err.message);
+    }
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  return out;
+}
+
+// opts.plants = false skips the pumping plant section (the monthly summary
+// works those out once for the whole month).
+async function buildDailySummary(day, opts = {}) {
+  const cfg    = opts.cfg || await dsSettings();
+  const canal  = await dsCanal(day, cfg);
+  const gauges = await dsGauges(day, cfg);
+  const wells  = await dsWells(day, cfg);
+  const order  = await dsWaterOrder(day, canal, cfg);
+  const plants = opts.plants === false ? [] : await dsPlants(day);
+  const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
+  return { day, built_at: now, settings: cfg, canal, gauges, wells, order, plants };
+}
+
+// Pacific "now" (the pool runs in America/Los_Angeles)
+async function dsNow() {
+  const { rows: [r] } = await pool.query(
+    `SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS today,
+            to_char(CURRENT_DATE - 1, 'YYYY-MM-DD') AS yesterday,
+            to_char(LOCALTIME, 'HH24:MI') AS hhmm`);
+  return r;
+}
+
+// Every minute: at/after 3:30 PM save today's snapshot once; after midnight
+// save yesterday's final copy once. ON CONFLICT / WHERE keep it to one write
+// even if two servers share the database.
+let _dsTicking = false;
+async function dailySummaryTick() {
+  if (_dsTicking) return;
+  _dsTicking = true;
+  try {
+    const { today, yesterday, hhmm } = await dsNow();
+    if (hhmm >= (await dsSettings()).snapshot_time) {
+      const { rows } = await pool.query('SELECT 1 FROM daily_summaries WHERE day = $1 AND snapshot IS NOT NULL', [today]);
+      if (!rows.length) {
+        const data = await buildDailySummary(today);
+        await pool.query(
+          `INSERT INTO daily_summaries (day, snapshot, snapshot_at) VALUES ($1, $2, NOW())
+           ON CONFLICT (day) DO UPDATE SET snapshot = EXCLUDED.snapshot, snapshot_at = NOW()
+           WHERE daily_summaries.snapshot IS NULL`, [today, JSON.stringify(data)]);
+        console.log(`Daily summary: saved 3:30 snapshot for ${today}`);
+      }
+    }
+    const { rows: y } = await pool.query('SELECT final FROM daily_summaries WHERE day = $1', [yesterday]);
+    if (!y.length || y[0].final == null) {
+      const data = await buildDailySummary(yesterday);
+      await pool.query(
+        `INSERT INTO daily_summaries (day, final, final_at) VALUES ($1, $2, NOW())
+         ON CONFLICT (day) DO UPDATE SET final = EXCLUDED.final, final_at = NOW()
+         WHERE daily_summaries.final IS NULL`, [yesterday, JSON.stringify(data)]);
+      console.log(`Daily summary: finalized ${yesterday}`);
+    }
+  } catch (err) {
+    if (!/does not exist/.test(err.message)) console.error('Daily summary tick:', err.message);
+  } finally {
+    _dsTicking = false;
+  }
+}
+setTimeout(dailySummaryTick, 15000);
+setInterval(dailySummaryTick, 60000);
+
+// What changed between two copies of the report, by row key: rows added,
+// changed (any shown value differs) or removed.
+const DS_SECTIONS = ['canal', 'gauges', 'wells', 'plants'];
+function dsRows(data) {
+  return [...DS_SECTIONS.flatMap(k => data[k] || []), ...((data.order && data.order.lines) || [])];
+}
+// Only a row's own entered values count as a change — not figures derived from
+// other readings (AF since last, previous level…), which move when an earlier
+// day is edited.
+const DS_DERIVED = ['flags', 'af_since', 'expected_af', 'hours', 'prev_at', 'prev_level', 'prev_date', 'change'];
+// Key order doesn't count: the saved copies come back from JSONB with their
+// keys reordered.
+function dsStable(v) {
+  if (Array.isArray(v)) return `[${v.map(dsStable).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${dsStable(v[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+// withDerived: also count figures worked out from other readings (used to tell
+// whether a finished day's numbers still match the database).
+function dsDiff(base, cur, withDerived = false) {
+  const strip = r => dsStable(withDerived ? r : Object.fromEntries(Object.entries(r).filter(([k]) => !DS_DERIVED.includes(k))));
+  const before = new Map(dsRows(base).map(r => [r.key, strip(r)]));
+  const marks = {}, removed = [];
+  for (const r of dsRows(cur)) {
+    if (!before.has(r.key)) marks[r.key] = 'added';
+    else if (before.get(r.key) !== strip(r)) marks[r.key] = 'changed';
+  }
+  const curKeys = new Set(dsRows(cur).map(r => r.key));
+  for (const r of dsRows(base)) {
+    if (!curKeys.has(r.key) && !r.key.startsWith('order:') && !r.key.startsWith('plant:'))
+      removed.push(r.name ? `${r.name}${r.time ? ' ' + r.time : ''}` : r.key);
+  }
+  return { marks, removed };
+}
+
+// The report for one day, as shown: the final copy once the day is over (else
+// the live data), with changes since the 3:30 snapshot marked.
+async function dailySummaryView(day) {
+  const { today, hhmm } = await dsNow();
+  if (day > today) return { error: 'That day has not happened yet' };
+  const { rows: [row] } = await pool.query(
+    `SELECT snapshot, final, snapshot_at, final_at, refreshes FROM daily_summaries WHERE day = $1`, [day]);
+  const cfg = await dsSettings();
+  let data, state;
+  if (row?.final) { data = row.final; state = 'final'; }
+  else {
+    data = await buildDailySummary(day, { cfg });
+    state = day === today ? (hhmm < cfg.snapshot_time ? 'preview' : 'open') : 'live';
+  }
+  // Copies saved before lines were limited to the day's order still list every
+  // linked line — show only lines with an ordered CFS
+  if (data.order?.lines) data = { ...data, order: { ...data.order, lines: data.order.lines.filter(l => l.ordered != null) } };
+  const diff = row?.snapshot ? dsDiff(row.snapshot, data) : { marks: {}, removed: [] };
+  // After the day is final: how many rows no longer match the database
+  // (readings edited, or anything they're worked out from). Refresh fixes it.
+  let changed_since_final = 0;
+  if (state === 'final') changed_since_final = await dsChangedSince(day, data, cfg);
+  const flagCount = dsRows(data).reduce((n, r) => n + (r.flags ? r.flags.length : 0), 0);
+  return {
+    ...data, settings: data.settings || DS_DEFAULTS, state, flag_count: flagCount,
+    snapshot_at: row?.snapshot_at || null, final_at: row?.final_at || null,
+    marks: diff.marks, removed: diff.removed, changed_since_final,
+    refreshes: Array.isArray(row?.refreshes) ? row.refreshes : [],
+  };
+}
+
+// Rows of a saved copy that differ from a fresh build (built with the copy's
+// own limits, so a settings change alone doesn't count).
+async function dsChangedSince(day, saved, cfg) {
+  const live = await buildDailySummary(day, { cfg: saved.settings ? { ...DS_DEFAULTS, ...saved.settings } : cfg });
+  const strip = d => ({ ...d, order: { ...d.order, lines: (d.order?.lines || []).filter(l => l.ordered != null) } });
+  const d = dsDiff(strip(saved), strip(live), true);
+  return Object.keys(d.marks).length + d.removed.length;
+}
+
+// Supervisors: rebuild a finished day from the current database (after
+// readings were corrected) and log it in the report — who, when, how many rows.
+app.post('/api/reports/daily-summary/refresh', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const day = dsDayParam(req.body || {});
+  if (!day) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+  try {
+    const { rows: [row] } = await pool.query('SELECT final FROM daily_summaries WHERE day = $1', [day]);
+    if (!row?.final) return res.status(400).json({ error: 'Only a finished day can be refreshed — this day already shows the current readings' });
+    const cfg = await dsSettings();
+    const changes = await dsChangedSince(day, row.final, cfg);
+    const fresh = await buildDailySummary(day, { cfg });
+    const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
+    const entry = { at: now, by: req.user.full_name || req.user.username, changes };
+    await pool.query(
+      `UPDATE daily_summaries SET final = $2, refreshes = COALESCE(refreshes, '[]'::jsonb) || $3::jsonb WHERE day = $1`,
+      [day, JSON.stringify(fresh), JSON.stringify([entry])]);
+    res.json({ ok: true, ...entry });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Summary Settings (Settings → Admin): the limits the Summary report flags at.
+const DS_LABELS = {
+  totalizer_tol_pct: 'Totalizer % off', totalizer_min_af: 'Totalizer AF off', totalizer_max_days: 'Totalizer days back',
+  gauge_jump_ft: 'Staff gauge change', order_tol_cfs: 'Water order cfs off', order_tol_pct: 'Water order % off',
+};
+app.get('/api/settings/summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  try { res.json({ settings: await dsSettings(), defaults: DS_DEFAULTS, limits: DS_LIMITS }); }
+  catch (err) { handleErr(res, err); }
+});
+app.put('/api/settings/summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const b = req.body || {};
+  const clean = {};
+  for (const [k, [lo, hi]] of Object.entries(DS_LIMITS)) {
+    const v = Number(b[k]);
+    if (b[k] == null || b[k] === '' || !Number.isFinite(v) || v < lo || v > hi)
+      return res.status(400).json({ error: `${DS_LABELS[k]} must be between ${lo} and ${hi}` });
+    clean[k] = v;
+  }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(b.snapshot_time || '')))
+    return res.status(400).json({ error: 'Save time must be HH:MM' });
+  clean.snapshot_time = b.snapshot_time;
+  try {
+    await pool.query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [DS_SETTINGS_KEY, JSON.stringify(clean)]);
+    res.json({ ok: true, settings: clean });
+  } catch (err) { handleErr(res, err); }
+});
+
+function dsDayParam(q) {
+  const day = String(q.date || '');
+  return isValidIsoDate(day) ? day : null;
+}
+
+app.get('/api/reports/daily-summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const day = dsDayParam(req.query);
+  if (!day) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+  try {
+    const v = await dailySummaryView(day);
+    if (v.error) return res.status(400).json({ error: v.error });
+    res.json(v);
+  } catch (err) { handleErr(res, err); }
+});
+
+// Order-line → canal structure links for "Water order vs actual"
+app.get('/api/reports/daily-summary/links', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  try {
+    const { rows: structures } = await pool.query(
+      `SELECT structure_id, structure_name FROM canal_structures
+       WHERE in_service IS NOT FALSE ORDER BY sort_order NULLS LAST, structure_name`);
+    const lines = Object.entries(WATER_ORDER_SECTIONS).flatMap(([section, defs]) =>
+      defs.filter(d => !d.computed).map(d => ({ line: `${section}:${d.key}`, section, label: d.label })));
+    res.json({ lines, structures, links: await dsLinks() });
+  } catch (err) { handleErr(res, err); }
+});
+
+app.put('/api/reports/daily-summary/links', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const links = req.body?.links;
+  if (!links || typeof links !== 'object' || Array.isArray(links)) return res.status(400).json({ error: 'links must be an object' });
+  const clean = {};
+  try {
+    const { rows } = await pool.query('SELECT structure_id FROM canal_structures');
+    const valid = new Set(rows.map(r => r.structure_id));
+    for (const [line, ids] of Object.entries(links)) {
+      const [section, key] = String(line).split(':');
+      if (!WATER_ORDER_KEYS[section] || !WATER_ORDER_KEYS[section].has(key)) return res.status(400).json({ error: `Unknown order line ${line}` });
+      if (!Array.isArray(ids)) return res.status(400).json({ error: 'Each line needs a list of structure ids' });
+      const list = [...new Set(ids.map(Number))];
+      if (!list.every(id => valid.has(id))) return res.status(400).json({ error: 'Unknown canal structure' });
+      if (list.length) clean[`${section}:${key}`] = list;
+    }
+    await pool.query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [DS_LINKS_KEY, JSON.stringify(clean)]);
+    res.json({ ok: true, links: clean });
+  } catch (err) { handleErr(res, err); }
+});
+
+app.get('/api/reports/daily-summary/export', async (req, res) => {
+  const { token } = req.query;
+  if (token) {
+    const t = downloadTokens.get(token);
+    if (!t || Date.now() > t.expires) return res.status(401).json({ error: 'Invalid or expired token' });
+    downloadTokens.delete(token);
+  } else {
+    const sessionUser = getSession(req.cookies?.fo_session);
+    if (!sessionUser) return res.status(401).json({ error: 'Unauthorized' });
+    if (!SUPERVISOR_ROLES.includes(sessionUser.role)) return res.status(403).json({ error: 'Forbidden' });
+  }
+  const day = dsDayParam(req.query);
+  if (!day) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+  try {
+    const v = await dailySummaryView(day);
+    if (v.error) return res.status(400).json({ error: v.error });
+    // Summary → "Hide flags": leave out the Flagged list and every Check column
+    const hideFlags = req.query.hide_flags === '1';
+    const mark = r => ({ added: 'Added after 3:30', changed: 'Changed after 3:30' }[v.marks[r.key]] || '');
+    const chk = r => (r.flags || []).join('; ');
+    const n = x => (x == null ? '' : x);
+    const wb = XLSX.utils.book_new();
+    const add = (name, aoa, cols) => {
+      const ci = hideFlags ? (aoa[0] || []).indexOf('Check') : -1;
+      if (ci >= 0) {
+        aoa = aoa.map(row => row.filter((_, i) => i !== ci));
+        cols = cols.filter((_, i) => i !== ci);
+      }
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = cols.map(w => ({ wch: w }));
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    const flags = dsRows(v).flatMap(r => (r.flags || []).map(f => [r.name || r.label, f]));
+    add('Summary', [
+      [`Daily Summary — ${day}`],
+      [{ final: 'Final', open: 'Open (updates until midnight)', preview: 'Preview (report is saved at 3:30 PM)', live: 'Built from current data' }[v.state] || v.state],
+      [`Canal readings: ${v.canal.length}`, `Staff gauges: ${v.gauges.length}`, `Well readings: ${v.wells.length}`],
+      ...v.refreshes.map(r => [`Numbers changed — report refreshed ${r.at.replace('T', ' ').slice(0, 16)} by ${r.by} (${r.changes} row${r.changes === 1 ? '' : 's'} changed)`]),
+      [],
+      ...(hideFlags ? [] : [['Flagged', 'Check'], ...(flags.length ? flags : [['None', '']])]),
+      ...(v.removed.length ? [[], ['Removed after 3:30', v.removed.join('; ')]] : []),
+    ], [36, 90]);
+    add('Canal', [['Structure', 'Time', 'CFS', 'Totalizer (AF)', 'AF since last', 'Expected AF', 'Hours since last', 'Entered by', 'Notes', 'Check', 'After 3:30'],
+      ...v.canal.map(r => [r.name, r.time, n(r.cfs), n(r.totalizer) + (r.corrected ? ' (corrected)' : ''), n(r.af_since), n(r.expected_af), n(r.hours), r.entered_by, r.notes, chk(r), mark(r)])],
+      [30, 7, 8, 16, 12, 12, 10, 12, 30, 60, 18]);
+    add('Staff Gauges', [['Location', 'Pond / Outlet', 'Time', 'Level (ft)', 'Previous', 'Change', 'Max', 'Entered by', 'Notes', 'Check', 'After 3:30'],
+      ...v.gauges.map(r => [r.location, r.name, r.time, n(r.level), n(r.prev_level), n(r.change), n(r.max_gauge), r.entered_by, r.notes, chk(r), mark(r)])],
+      [18, 26, 7, 10, 10, 9, 8, 12, 30, 50, 18]);
+    add('Wells', [['Well', 'Area', 'Time', 'On/Off', 'CFS', 'Totalizer (AF)', 'AF since last', 'Expected AF', 'Hours since last', 'Entered by', 'Check', 'After 3:30'],
+      ...v.wells.map(r => [r.name, r.area, r.time, r.on_off, n(r.cfs), n(r.totalizer), n(r.af_since), n(r.expected_af), n(r.hours), r.entered_by, chk(r), mark(r)])],
+      [20, 10, 7, 7, 8, 14, 12, 12, 10, 12, 60, 18]);
+    add('Water Order', [['Line', 'Section', 'Ordered CFS', 'Read CFS', 'Difference', 'Linked structures', 'Check'],
+      ...v.order.lines.map(r => [r.label, r.section, n(r.ordered), n(r.actual), n(r.diff),
+        r.linked ? r.structures.map(s => `${s.name}${s.cfs != null ? ` ${s.cfs} cfs @ ${s.time}` : ' (not read)'}`).join('; ') : 'not linked', chk(r)])],
+      [36, 9, 12, 10, 11, 50, 50]);
+    add('Pumping Plants', [['Plant', 'Pump hours', 'Pumps run', 'Readings', 'Check'],
+      ...v.plants.map(r => [r.name, n(r.pump_hours), `${r.pumps_run}/${r.pumps}`, r.readings, chk(r)])],
+      [18, 11, 10, 10, 90]);
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="DailySummary_${day}.xlsx"`);
+    res.send(buf);
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Monthly Summary ──────────────────────────────────────────────────────────
+// Summary report → Monthly tab: every flag of the month (from each day's
+// finished copy where there is one, so refreshed days count as refreshed, else
+// built from the readings), monthly totals — AF per canal turnout (Canal
+// Monthly's midnight-to-midnight math), AF per well, pump hours per plant — and
+// each staff gauge's low / high / last level and days above its max.
+async function buildMonthlySummary(month) {
+  const range = canalMonthRange(month);           // start = last day of previous month
+  if (!range) return { error: 'month must be YYYY-MM' };
+  const first = `${range.month}-01`;
+  const { today } = await dsNow();
+  if (first > today) return { error: 'That month has not started yet' };
+  const last = range.end;                          // month end, or today if sooner
+  const cfg = await dsSettings();
+  const dayMs = 86400000;
+  const days = [];
+  for (let d = first; d <= last; d = ppIso(ppMs(d + 'T00:00:00') + dayMs).slice(0, 10)) days.push(d);
+
+  // Flags, day by day
+  const { rows: saved } = await pool.query(
+    `SELECT to_char(day, 'YYYY-MM-DD') AS day, final FROM daily_summaries WHERE day BETWEEN $1 AND $2 AND final IS NOT NULL`,
+    [first, last]);
+  const finals = new Map(saved.map(r => [r.day, r.final]));
+  const flags = [];
+  for (const day of days) {
+    const d = finals.get(day) || await buildDailySummary(day, { cfg, plants: false });
+    const add = (sec, rows) => (rows || []).forEach(r => (r.flags || []).forEach(text =>
+      flags.push({ day, sec, name: r.name || r.label, time: r.time || '', text })));
+    add('canal', d.canal); add('gauges', d.gauges); add('wells', d.wells);
+    add('order', (d.order?.lines || []).filter(l => l.ordered != null));
+  }
+
+  // Canal turnouts: AF for the month (only structures read in or around the month)
+  const { rows: sids } = await pool.query(
+    `SELECT DISTINCT structure_id FROM readings_canal WHERE reading_date BETWEEN $1 AND $2`, [first, range.monthEnd]);
+  const canal = sids.length ? (await buildCanalMonthly(range, sids.map(r => r.structure_id))).map(s => {
+    const days = s.rows.filter(r => !r.start && !r.next && r.af != null).length;
+    // No midnight worked out yet (e.g. only read once so far): blank, not 0
+    return { key: `canal:${s.structure_id}`, name: s.structure_name, af: days ? s.totals.af : null, days, pending: s.pending };
+  }) : [];
+
+  // Wells: totalizer change over the month, straight line between readings
+  const ws = ppMs(`${first}T00:00:00`), we = Math.min(ppMs(`${range.monthEnd}T00:00:00`) + dayMs, ppMs(`${last}T00:00:00`) + dayMs);
+  const { rows: wpts } = await pool.query(`
+    WITH ids AS (SELECT DISTINCT well_id FROM readings_well WHERE reading_date BETWEEN $1 AND $2 AND totalizer IS NOT NULL)
+    SELECT w.well_id, w.common_name, w.area,
+           to_char(r.reading_date + COALESCE(r.reading_time, TIME '00:00'), 'YYYY-MM-DD"T"HH24:MI:SS') AS ts, r.totalizer
+    FROM ids JOIN wells w ON w.well_id = ids.well_id
+    JOIN readings_well r ON r.well_id = ids.well_id AND r.totalizer IS NOT NULL
+    WHERE r.reading_date BETWEEN ($1::date - 62) AND ($2::date + 62)
+    ORDER BY w.area NULLS LAST, w.common_name, ts`, [first, range.monthEnd]);
+  const byWell = new Map();
+  for (const r of wpts) {
+    if (!byWell.has(r.well_id)) byWell.set(r.well_id, { name: r.common_name, area: r.area || '', pts: [] });
+    const pts = byWell.get(r.well_id).pts, t = ppMs(r.ts), v = Number(r.totalizer);
+    if (pts.length && pts[pts.length - 1].t === t) pts[pts.length - 1].v = v; else pts.push({ t, v });
+  }
+  const wells = [...byWell.entries()].map(([id, w]) => {
+    const u = ppUsage(w.pts, ws, we, 'AF');
+    return { key: `well:${id}`, name: w.name, area: w.area, af: dsRound(u.total),
+             start_est: u.start_est, end_est: u.end_est,
+             readings: w.pts.filter(p => p.t >= ws && p.t < we).length };
+  });
+
+  // Pumping plants: pump hours for the month, and their meter checks
+  const plants = [];
+  const { rows: sites } = await pool.query(`
+    SELECT DISTINCT s.site_id::text AS site_id, s.site_name::text AS site_name
+    FROM pump_positions pp JOIN sites s ON s.site_id::text = pp.site_id::text
+    WHERE COALESCE(s.site_name, '') !~* 'service.?truck'`);
+  for (const s of sites) {
+    try {
+      const r = await buildPumpingPlantReport({ siteId: s.site_id }, { range: 'month', month: range.month });
+      if (!r || r.error || r.notFound) continue;
+      const name = String(s.site_name).replace('Site', 'Plant');
+      if (r.pump_hours_total == null && !r.equipment.some(e => e.readings)) continue;   // not read this month
+      plants.push({ key: `plant:${s.site_id}`, name, pump_hours: dsRound(r.pump_hours_total, 1),
+                    pumps: r.equipment.filter(e => e.type === 'pump').length });
+      r.equipment.forEach(e => e.issues.filter(i => i.kind !== 'stale').forEach(i =>
+        flags.push({ day: (i.at || '').slice(0, 10) || first, sec: 'plants', name: `${name} · ${e.label}`, time: '', text: i.text })));
+    } catch (err) { console.error('Monthly summary plant', s.site_id, err.message); }
+  }
+  plants.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+  // Staff gauges: low / high / last, days above max
+  const { rows: g } = await pool.query(`
+    SELECT COALESCE('pond:' || g.pond_id, 'outlet:' || g.outlet_id) AS key,
+           COALESCE(p.name, o.name) AS name, COALESCE(pl.name, ol.name) AS location,
+           COALESCE(p.max_gauge, o.max_gauge) AS max_gauge,
+           MIN(g.level_ft) AS low, MAX(g.level_ft) AS high, COUNT(*) AS readings,
+           COUNT(DISTINCT g.reading_date) FILTER (WHERE g.level_ft > COALESCE(p.max_gauge, o.max_gauge)) AS days_over,
+           (ARRAY_AGG(g.level_ft ORDER BY g.reading_date DESC, g.reading_time DESC NULLS LAST, g.reading_id DESC))[1] AS last,
+           to_char(MAX(g.reading_date), 'YYYY-MM-DD') AS last_date,
+           MIN(COALESCE(pl.sort_order, ol.sort_order)) AS lsort, MIN(COALESCE(p.sort_order, o.sort_order)) AS psort
+    FROM readings_staff_gauge g
+    LEFT JOIN ponds p           ON p.pond_id = g.pond_id
+    LEFT JOIN pond_locations pl ON pl.location_id = p.location_id
+    LEFT JOIN river_outlets o   ON o.outlet_id = g.outlet_id
+    LEFT JOIN pond_locations ol ON ol.location_id = o.location_id
+    WHERE g.reading_date BETWEEN $1 AND $2
+    GROUP BY 1, 2, 3, 4
+    ORDER BY lsort NULLS LAST, psort NULLS LAST, name`, [first, last]);
+  const gauges = g.map(r => ({
+    key: `gauge:${r.key}`, name: r.name || '?', location: r.location || '', max_gauge: dsNum(r.max_gauge),
+    low: dsNum(r.low), high: dsNum(r.high), last: dsNum(r.last), last_date: r.last_date,
+    readings: Number(r.readings), days_over: Number(r.days_over),
+  }));
+
+  const SEC_ORDER = ['canal', 'gauges', 'wells', 'order', 'plants'];
+  flags.sort((a, b) => a.day.localeCompare(b.day) || SEC_ORDER.indexOf(a.sec) - SEC_ORDER.indexOf(b.sec)
+    || a.time.localeCompare(b.time));
+  // Most-flagged names first, for spotting a meter that keeps acting up
+  const counts = new Map();
+  flags.forEach(f => {
+    const k = `${f.sec}|${f.name}`;
+    const c = counts.get(k) || { sec: f.sec, name: f.name, days: new Set() };
+    c.days.add(f.day); counts.set(k, c);
+  });
+  const repeat = [...counts.values()].filter(c => c.days.size > 1)
+    .map(c => ({ sec: c.sec, name: c.name, days: c.days.size })).sort((a, b) => b.days - a.days).slice(0, 10);
+
+  return { month: range.month, first, last, through_today: last < range.monthEnd, settings: cfg,
+           flags, repeat, canal, wells, plants, gauges };
+}
+
+function dsMonthParam(q) {
+  const m = String(q.month || '');
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(m) ? m : null;
+}
+
+app.get('/api/reports/monthly-summary', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const month = dsMonthParam(req.query);
+  if (!month) return res.status(400).json({ error: 'month must be YYYY-MM' });
+  try {
+    const r = await buildMonthlySummary(month);
+    if (r.error) return res.status(400).json({ error: r.error });
+    res.json(r);
+  } catch (err) { handleErr(res, err); }
+});
+
+app.get('/api/reports/monthly-summary/export', async (req, res) => {
+  const { token } = req.query;
+  if (token) {
+    const t = downloadTokens.get(token);
+    if (!t || Date.now() > t.expires) return res.status(401).json({ error: 'Invalid or expired token' });
+    downloadTokens.delete(token);
+  } else {
+    const sessionUser = getSession(req.cookies?.fo_session);
+    if (!sessionUser) return res.status(401).json({ error: 'Unauthorized' });
+    if (!SUPERVISOR_ROLES.includes(sessionUser.role)) return res.status(403).json({ error: 'Forbidden' });
+  }
+  const month = dsMonthParam(req.query);
+  if (!month) return res.status(400).json({ error: 'month must be YYYY-MM' });
+  try {
+    const m = await buildMonthlySummary(month);
+    if (m.error) return res.status(400).json({ error: m.error });
+    // Summary → "Hide flags": no Flags sheet; the title moves to the first sheet
+    const hideFlags = req.query.hide_flags === '1';
+    const title = `Monthly Summary — ${m.month}${m.through_today ? ` (through ${m.last})` : ''}`;
+    const n = x => (x == null ? '' : x);
+    const SEC = { canal: 'Canal', gauges: 'Staff Gauge', wells: 'Well', order: 'Water Order', plants: 'Pumping Plant' };
+    const wb = XLSX.utils.book_new();
+    const add = (name, aoa, cols) => {
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = cols.map(w => ({ wch: w }));
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    if (!hideFlags) add('Flags', [[title], [],
+      ['Most flagged', 'Days'], ...(m.repeat.length ? m.repeat.map(r => [`${SEC[r.sec]} · ${r.name}`, r.days]) : [['None', '']]), [],
+      ['Date', 'Section', 'Name', 'Time', 'Check'],
+      ...m.flags.map(f => [f.day, SEC[f.sec], f.name, f.time, f.text])], [14, 14, 36, 7, 80]);
+    add('Canal AF', [...(hideFlags ? [[title], []] : []), ['Turnout / turn-in', 'AF (month)', 'Days with AF', 'Days pending'],
+      ...m.canal.map(r => [r.name, n(r.af), r.days, r.pending])], [34, 12, 12, 12]);
+    add('Wells AF', [['Well', 'Area', 'AF (month)', 'Readings', 'Estimated ends'],
+      ...m.wells.map(r => [r.name, r.area, n(r.af), r.readings, [r.start_est && 'start', r.end_est && 'end'].filter(Boolean).join(', ')])], [20, 12, 12, 10, 14]);
+    add('Pump Hours', [['Plant', 'Pump hours (month)', 'Pumps'], ...m.plants.map(r => [r.name, n(r.pump_hours), r.pumps])], [18, 18, 8]);
+    add('Staff Gauges', [['Location', 'Pond / Outlet', 'Low', 'High', 'Last', 'Last read', 'Max', 'Days above max', 'Readings'],
+      ...m.gauges.map(r => [r.location, r.name, n(r.low), n(r.high), n(r.last), r.last_date, n(r.max_gauge), r.days_over, r.readings])],
+      [18, 26, 8, 8, 8, 12, 8, 14, 10]);
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="MonthlySummary_${m.month}.xlsx"`);
+    res.send(buf);
+  } catch (err) { handleErr(res, err); }
+});
+
 // ── Canal Readings — Monthly ────────────────────────────────────────────────
 // One row per day for each selected turnout / turn-in, from the last day of the
 // previous month (the starting point) to the end of the month, or to today for
@@ -5101,19 +6190,25 @@ async function buildCanalMonthly(range, ids) {
   `, [ids]);
   if (range.end < range.start) {
     return structs.map(s => ({ structure_id: s.structure_id, structure_name: s.structure_name,
-                               rows: [], totals: { af: 0, cfs: 0 }, pending: 0 }));
+                               rows: [], totals: { af: 0, cfs: 0 }, pending: 0,
+                               span: { from: `${range.month}-01`, to: null, start_value: null, end_value: null, af: null } }));
   }
 
   const dayMs = 86400000;
   const nextDay = d => ppIso(ppMs(d + 'T00:00:00') + dayMs).slice(0, 10);
   const days = [];
   for (let d = range.start; d <= range.end; d = nextDay(d)) days.push(d);
+  // A finished month also shows the 1st of the next month at the bottom, for
+  // reference (the reading taken that day is what the month's last midnight is
+  // worked out from). Like the starting row, it is not in the totals.
+  const nextFirst = nextDay(range.monthEnd);
+  if (range.end === range.monthEnd && nextFirst <= todayString()) days.push(nextFirst);
   // Midnights needed: the one opening the starting row through the one closing
   // the last row. Readings are fetched from the last one at or before the first
   // midnight to the first one at or after the last, so every midnight in between
   // has a reading on each side when one exists.
   const openTs  = `${range.start}T00:00:00`;
-  const closeTs = `${nextDay(range.end)}T00:00:00`;
+  const closeTs = `${nextDay(days[days.length - 1])}T00:00:00`;
   const { rows: [{ now }] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') AS now`);
   const nowMs = ppMs(now);
 
@@ -5228,7 +6323,7 @@ async function buildCanalMonthly(range, ids) {
       const midnight = M(close), prior = M(open);
       const af = midnight != null && prior != null ? midnight - prior : null;
       return {
-        date, start: i === 0,
+        date, start: i === 0, next: date > range.monthEnd,
         carried: !dayReadings.length,
         reading_id: dayReading ? dayReading.reading_id : null,
         time: dayReading ? dayReading.t : null,
@@ -5247,7 +6342,8 @@ async function buildCanalMonthly(range, ids) {
         notes: [...new Set(dayReadings.map(r => (r.notes || '').trim()).filter(Boolean))].join('; '),
       };
     });
-    const counted = rows.filter(r => !r.start && r.af != null);
+    const inMonth = rows.filter(r => !r.start && !r.next);
+    const counted = inMonth.filter(r => r.af != null);
     const totals = {
       af:  Number(counted.reduce((t, r) => t + r.af, 0).toFixed(2)),
       cfs: Number(counted.reduce((t, r) => t + r.cfs, 0).toFixed(2)),
@@ -5257,27 +6353,40 @@ async function buildCanalMonthly(range, ids) {
       if (r.af  != null) r.af  = Number(r.af.toFixed(2));
       if (r.cfs != null) r.cfs = Number(r.cfs.toFixed(2));
     }
-    return { structure_id: s.structure_id, structure_name: s.structure_name, rows, totals,
-             pending: rows.filter(r => !r.start && r.af == null && r.pending).length };
+    // The meter at 0000 on the 1st (the starting row's midnight) and at 2400 on
+    // the month's last day (or the last day so far), and the change between.
+    const lastRow = inMonth[inMonth.length - 1];
+    const span = {
+      from: `${range.month}-01`, to: lastRow ? lastRow.date : null,
+      start_value: rows[0]?.midnight ?? null, end_value: lastRow?.midnight ?? null,
+    };
+    span.af = span.start_value != null && span.end_value != null
+      ? Number((span.end_value - span.start_value).toFixed(2)) : null;
+    return { structure_id: s.structure_id, structure_name: s.structure_name, rows, totals, span,
+             pending: inMonth.filter(r => r.af == null && r.pending).length };
   });
 }
 
 // Turnouts / turn-ins to offer for a month: everything in service, plus any
 // retired structure that still has readings in that month, so a past month's
-// report can still be run for it.
+// report can still be run for it. read_in_month = has a reading between the 1st
+// and the last day of the month (the selector's "If Read" button).
 app.get('/api/reports/canal/monthly/structures', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
   const range = canalMonthRange(req.query.month);
   if (!range) return res.status(400).json({ error: 'month must be YYYY-MM' });
   try {
     const { rows } = await pool.query(`
-      SELECT cs.structure_id, cs.structure_name, cs.in_service
+      SELECT cs.structure_id, cs.structure_name, cs.in_service,
+             EXISTS (SELECT 1 FROM readings_canal r
+                     WHERE r.structure_id = cs.structure_id
+                       AND r.reading_date BETWEEN $3 AND $2) AS read_in_month
       FROM canal_structures cs
       WHERE cs.in_service = true
          OR EXISTS (SELECT 1 FROM readings_canal r
                     WHERE r.structure_id = cs.structure_id
                       AND r.reading_date BETWEEN $1 AND $2)
       ORDER BY cs.sort_order, cs.structure_id
-    `, [range.start, range.monthEnd]);
+    `, [range.start, range.monthEnd, `${range.month}-01`]);
     res.json(rows);
   } catch (err) { handleErr(res, err); }
 });
@@ -5292,9 +6401,119 @@ app.get('/api/reports/canal/monthly', requireAuth, requireRole(...SUPERVISOR_ROL
   } catch (err) { handleErr(res, err); }
 });
 
+// ── Editing a canal reading (History → ✎) ────────────────────────────────────
+// Water planners, supervisors and admins can edit any reading at any time; other
+// roles only their own, within 24 hours of the reading's date/time (the same
+// window as deleting). The operator's totalizer_reading_af is never changed — a
+// new totalizer goes in adjusted_af, which every report already uses in its
+// place. Each edit stamps adjusted_by/date/time (server clock and session, not
+// the request) and appends the previous values plus the reason to adjusted_note.
+const CANAL_EDIT_SELECT = `
+  SELECT r.reading_id, r.structure_id, cs.structure_name, cs.structure_type,
+         to_char(r.reading_date, 'YYYY-MM-DD') AS reading_date, to_char(r.reading_time, 'HH24:MI') AS reading_time,
+         r.entered_by, COALESCE(eu.full_name, r.entered_by) AS entered_by_name,
+         r.instantaneous_flow_cfs, r.totalizer_reading_af, r.adjusted_af, r.gate_setting,
+         r.head_reading_ft, r.derived_flow_cfs, r.notes,
+         r.adjusted_by, to_char(r.adjusted_date, 'YYYY-MM-DD') AS adjusted_date,
+         to_char(r.adjusted_time, 'HH24:MI') AS adjusted_time, r.adjusted_note,
+         (r.reading_date + COALESCE(r.reading_time, TIME '00:00')) >= LOCALTIMESTAMP - INTERVAL '24 hours' AS recent
+  FROM readings_canal r
+  JOIN canal_structures cs ON cs.structure_id = r.structure_id
+  LEFT JOIN users eu ON eu.username = r.entered_by
+  WHERE r.reading_id = $1`;
+
+function canCanalEdit(user, row) {
+  if (SUPERVISOR_ROLES.includes(user.role)) return true;
+  return row.entered_by === user.username && row.recent === true;
+}
+
+// "Previous: 11/19/2026 08:00 by Sam Supervisor · Flow 20 cfs · Totalizer 1,000 AF …"
+function canalPrevText(r) {
+  const n = v => (v == null || v === '' ? null : Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 }));
+  const [y, m, d] = r.reading_date.split('-');
+  const parts = [`Previous: ${m}/${d}/${y}${r.reading_time ? ' ' + r.reading_time : ''} by ${r.entered_by_name || r.entered_by || '?'}`];
+  if (r.instantaneous_flow_cfs != null) parts.push(`Flow ${n(r.instantaneous_flow_cfs)} cfs`);
+  if (r.adjusted_af != null) parts.push(`Totalizer ${n(r.adjusted_af)} AF (adjusted; entered ${n(r.totalizer_reading_af) ?? 'blank'})`);
+  else if (r.totalizer_reading_af != null) parts.push(`Totalizer ${n(r.totalizer_reading_af)} AF`);
+  if (r.gate_setting != null && r.gate_setting !== '') parts.push(`Gate ${r.gate_setting}`);
+  if (r.head_reading_ft != null) parts.push(`Head ${n(r.head_reading_ft)} ft`);
+  if (r.derived_flow_cfs != null) parts.push(`Derived flow ${n(r.derived_flow_cfs)} cfs`);
+  if (r.notes && r.notes.trim()) parts.push(`Notes "${r.notes.trim()}"`);
+  return parts.join(' · ') + '\nReason: ';
+}
+
+app.get('/api/canal-readings/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
+  try {
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    if (!canCanalEdit(req.user, r)) return res.status(403).json({ error: 'You can only edit your own readings within 24 hours' });
+    const { rows: [now] } = await pool.query(
+      `SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS date, to_char(LOCALTIME, 'HH24:MI') AS time`);
+    res.json({ ...r, prefill: canalPrevText(r),
+               adjuster: { by: req.user.username, name: req.user.full_name || req.user.username, ...now } });
+  } catch (err) { handleErr(res, err); }
+});
+
+app.put('/api/canal-readings/:id', requireAuth, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
+  const b = req.body || {};
+  const num = (v, label) => {
+    if (v == null || String(v).trim() === '') return null;
+    const x = Number(v);
+    if (!Number.isFinite(x)) throw new Error(`${label} must be a number`);
+    return x;
+  };
+  let vals;
+  try {
+    vals = {
+      flow: num(b.instantaneous_flow_cfs, 'Flow'), tot: num(b.totalizer, 'Totalizer'),
+      head: num(b.head_reading_ft, 'Head'), derived: num(b.derived_flow_cfs, 'Derived flow'),
+    };
+  } catch (e) { return res.status(400).json({ error: e.message }); }
+  if (!isValidIsoDate(String(b.reading_date || ''))) return res.status(400).json({ error: 'Date is required' });
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(b.reading_time || ''))) return res.status(400).json({ error: 'Time is required' });
+  const gate  = b.gate_setting == null || String(b.gate_setting).trim() === '' ? null : String(b.gate_setting).trim().slice(0, 50);
+  const notes = b.notes == null || String(b.notes).trim() === '' ? null : String(b.notes).trim();
+  const note  = String(b.adjusted_note || '').trim();
+  try {
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    if (!canCanalEdit(req.user, r)) return res.status(403).json({ error: 'You can only edit your own readings within 24 hours' });
+    // The reason is required: the note can't be left as just the prefilled
+    // previous values.
+    const pre = canalPrevText(r).trim();
+    const extra = (note.startsWith(pre) ? note.slice(pre.length) : note).replace(/^\s*reason:\s*/i, '').trim();
+    if (!note || !extra) return res.status(400).json({ error: 'Add a brief reason for the change' });
+    // A totalizer equal to what the operator entered needs no correction
+    const eq = (a, c) => (a == null && c == null) || (a != null && c != null && Number(a) === Number(c));
+    const adjusted = eq(vals.tot, r.totalizer_reading_af) ? null : vals.tot;
+    const same = r.reading_date === b.reading_date && r.reading_time === b.reading_time
+      && eq(vals.flow, r.instantaneous_flow_cfs) && eq(adjusted, r.adjusted_af)
+      && (gate ?? '') === (r.gate_setting ?? '') && eq(vals.head, r.head_reading_ft)
+      && eq(vals.derived, r.derived_flow_cfs) && (notes ?? '') === (r.notes ?? '').trim();
+    if (same) return res.status(400).json({ error: 'Nothing was changed' });
+    const { rows: [now] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD HH24:MI') AS stamp`);
+    const entry = `[${now.stamp} ${req.user.full_name || req.user.username}] ${note}`;
+    await pool.query(
+      `UPDATE readings_canal SET
+         reading_date = $2, reading_time = $3, instantaneous_flow_cfs = $4, adjusted_af = $5,
+         gate_setting = $6, head_reading_ft = $7, derived_flow_cfs = $8, notes = $9,
+         adjusted_by = $10, adjusted_date = CURRENT_DATE, adjusted_time = LOCALTIME(0),
+         adjusted_note = CASE WHEN COALESCE(adjusted_note, '') = '' THEN $11 ELSE adjusted_note || E'\n\n' || $11 END
+       WHERE reading_id = $1`,
+      [id, b.reading_date, b.reading_time, vals.flow, adjusted, gate, vals.head, vals.derived, notes,
+       req.user.username, entry]);
+    res.json({ ok: true, reading_id: id });
+  } catch (err) { handleErr(res, err); }
+});
+
 // Set or clear a supervisor's correction to a reading (readings_canal.adjusted_af).
 // The operator's totalizer_reading_af is never changed; the Monthly report uses
-// the correction in its place. Always targets an existing reading.
+// the correction in its place. Always targets an existing reading. Tracked like
+// a History edit: a reason is required, and who/when/what is stamped.
 app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid reading' });
@@ -5304,10 +6523,21 @@ app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVIS
     value = Number(raw);
     if (!Number.isFinite(value)) return res.status(400).json({ error: 'Adjusted reading must be a number' });
   }
+  const reason = String(req.body?.note || '').trim();
+  if (!reason) return res.status(400).json({ error: 'Add a brief reason for the change' });
   try {
-    const { rowCount } = await pool.query(
-      'UPDATE readings_canal SET adjusted_af = $1 WHERE reading_id = $2', [value, id]);
-    if (!rowCount) return res.status(404).json({ error: 'Reading not found' });
+    const { rows: [r] } = await pool.query(CANAL_EDIT_SELECT, [id]);
+    if (!r) return res.status(404).json({ error: 'Reading not found' });
+    const n = v => (v == null ? 'blank' : Number(v).toLocaleString('en-US', { maximumFractionDigits: 4 }));
+    const { rows: [now] } = await pool.query(`SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD HH24:MI') AS stamp`);
+    const entry = `[${now.stamp} ${req.user.full_name || req.user.username}] ${canalPrevText(r).replace(/\nReason: $/, '')}`
+      + `\nTotalizer ${value == null ? `correction removed (back to entered ${n(r.totalizer_reading_af)} AF)` : `corrected to ${n(value)} AF`} on Canal Monthly.`
+      + `\nReason: ${reason}`;
+    await pool.query(
+      `UPDATE readings_canal SET adjusted_af = $1,
+         adjusted_by = $3, adjusted_date = CURRENT_DATE, adjusted_time = LOCALTIME(0),
+         adjusted_note = CASE WHEN COALESCE(adjusted_note, '') = '' THEN $4 ELSE adjusted_note || E'\n\n' || $4 END
+       WHERE reading_id = $2`, [value, id, req.user.username, entry]);
     res.json({ reading_id: id, adjusted_af: value });
   } catch (err) { handleErr(res, err); }
 });
@@ -5317,11 +6547,19 @@ app.put('/api/canal-readings/:id/adjusted', requireAuth, requireRole(...SUPERVIS
 function canalMonthlyRowNote(r) {
   return [
     r.start ? 'Starting point (not in totals)' : '',
+    r.next ? 'Next month (not in totals)' : '',
     r.corrected ? `Reading corrected from ${r.observed_original ?? 'blank'}` : '',
     r.estimated ? 'Estimated: meter moved with no reading' : '',
     !r.start && r.pending ? 'Waiting for the next reading' : '',
     r.notes,
   ].filter(Boolean).join(' - ');
+}
+
+// "0000 11/1 – 2400 11/30" for the meter-to-meter line under the totals.
+// Mirrored by canalMonthlySpanLabel() in app.js.
+function canalMonthlySpanLabel(span) {
+  const md = d => (d ? `${+d.slice(5, 7)}/${+d.slice(8, 10)}` : '?');
+  return `0000 ${md(span.from)} – 2400 ${md(span.to)}`;
 }
 
 // Excel: one sheet per turnout / turn-in, laid out like the monthly sheets.
@@ -5361,6 +6599,8 @@ app.get('/api/reports/canal/monthly/export', async (req, res) => {
           r.cfs ?? '', r.af ?? '', r.flow ?? '', canalMonthlyRowNote(r),
         ]),
         ['', '', '', 'Total', s.totals.cfs, s.totals.af, '', ''],
+        [canalMonthlySpanLabel(s.span), '', s.span.start_value ?? '', s.span.end_value ?? '', '', s.span.af ?? '',
+         '', 'Meter at 0000 on the 1st to 2400 on the last day'],
       ];
       const ws = XLSX.utils.aoa_to_sheet(data);
       ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 7 } }];
@@ -5368,7 +6608,8 @@ app.get('/api/reports/canal/monthly/export', async (req, res) => {
                      { wch: 11 }, { wch: 11 }, { wch: 10 }, { wch: 48 }];
       // Two decimals for the computed columns, as on the sheets.
       for (let r = 2; r < data.length; r++) {
-        for (const c of [3, 4, 5]) {
+        // The last row (0000 – 2400 span) has its start meter in column 2.
+        for (const c of r === data.length - 1 ? [2, 3, 5] : [3, 4, 5]) {
           const cell = ws[XLSX.utils.encode_cell({ r, c })];
           if (cell && cell.t === 'n') cell.z = '0.00';
         }
@@ -6543,12 +7784,132 @@ app.get('/api/pm-records', requireAuth, async (req, res) => {
 app.post('/api/pm-records', requireAuth, async (req, res) => {
   const { pm_type, building, checklist, notes } = req.body;
   if (!pm_type || !checklist) return res.status(400).json({ error: 'pm_type and checklist required' });
+  // Wells PM records carry a well and are checked by POST /api/pm-records/wells.
+  if (pm_type === 'wells') return res.status(400).json({ error: 'Use /api/pm-records/wells for Wells PM' });
   try {
     const { rows } = await pool.query(
       `INSERT INTO pm_records (pm_type, building, completed_by, checklist, notes)
        VALUES ($1, $2, $3, $4, $5) RETURNING *`,
       [pm_type, building || null, req.user.user_id, JSON.stringify(checklist), notes || null]
     );
+    res.json(rows[0]);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// ── Wells PM (Procedure A-45 Well Site Electrical Maintenance) ───────────────
+// Semi-annual. The checklist is stored in pm_records.checklist as
+//   { operator, items: { step_key: true|false }, megger: { field: number } }
+// Megger fields are fixed here; anything else in the request is dropped.
+const WELL_PM_MEGGER_KEYS = ['buss_ab', 'buss_bc', 'buss_ca', 'buss_ag', 'buss_bg', 'buss_cg',
+                             'motor_ag', 'motor_bg', 'motor_cg', 'temp_f'];
+
+// Operational wells (the Well Readings list) with each one's last Wells PM.
+app.get('/api/pm-records/wells', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT w.well_id, w.common_name, w.state_well_number, w.area,
+             w.gps_latitude, w.gps_longitude,
+             p.pm_id AS last_pm_id,
+             to_char(p.completed_date, 'YYYY-MM-DD') AS last_pm_date,
+             (CURRENT_DATE - p.completed_date) AS days_since_pm
+      FROM wells w
+      LEFT JOIN LATERAL (
+        SELECT pm_id, completed_date FROM pm_records
+        WHERE pm_type = 'wells' AND well_id = w.well_id
+        ORDER BY completed_date DESC, completed_time DESC NULLS LAST, pm_id DESC
+        LIMIT 1
+      ) p ON true
+      WHERE LOWER(w.well_type) LIKE '%operational%'
+        AND (LOWER(w.status) NOT IN ('inactive','removed') OR w.status IS NULL)
+      ORDER BY w.discharge_pool NULLS LAST, w.common_name
+    `);
+    res.json(rows);
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// One well's Wells PM history (newest first), plus what the form shows from it:
+// the latest megger value and date for each field, and the last hour reading.
+app.get('/api/pm-records/wells/:wellId', requireAuth, async (req, res) => {
+  const wellId = parseInt(req.params.wellId, 10);
+  if (!Number.isInteger(wellId) || wellId < 1) return res.status(400).json({ error: 'Invalid well' });
+  try {
+    const { rows: records } = await pool.query(`
+      SELECT p.pm_id, p.pm_type, p.building, p.well_id,
+             to_char(p.completed_date, 'YYYY-MM-DD') AS completed_date,
+             to_char(p.completed_time, 'HH24:MI')    AS completed_time,
+             u.full_name AS completed_by_name, p.checklist, p.notes, p.closing_meter
+      FROM pm_records p
+      LEFT JOIN users u ON u.user_id = p.completed_by
+      WHERE p.pm_type = 'wells' AND p.well_id = $1
+      ORDER BY p.completed_date DESC, p.completed_time DESC NULLS LAST, p.pm_id DESC
+      LIMIT 50`, [wellId]);
+    const prev_megger = {};
+    for (const r of records) {
+      const m = r.checklist?.megger || {};
+      for (const k of WELL_PM_MEGGER_KEYS) {
+        if (prev_megger[k] || m[k] == null || m[k] === '') continue;
+        prev_megger[k] = { value: Number(m[k]), date: r.completed_date };
+      }
+    }
+    const { rows: [hr] } = await pool.query(`
+      SELECT hour_reading, to_char(reading_date, 'YYYY-MM-DD') AS reading_date
+      FROM readings_well WHERE well_id = $1 AND hour_reading IS NOT NULL
+      ORDER BY reading_date DESC, reading_time DESC NULLS LAST LIMIT 1`, [wellId]);
+    res.json({ records, prev_megger, last_hour_reading: hr || null });
+  } catch (err) {
+    handleErr(res, err);
+  }
+});
+
+// Save a Wells PM. Date/time/operator default to now and the signed-in user;
+// completed_by is always the signed-in user.
+app.post('/api/pm-records/wells', requireAuth, async (req, res) => {
+  const b = req.body || {};
+  const wellId = parseInt(b.well_id, 10);
+  if (!Number.isInteger(wellId) || wellId < 1) return res.status(400).json({ error: 'well_id required' });
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.completed_date || '') ? b.completed_date : null;
+  const time = /^\d{2}:\d{2}(:\d{2})?$/.test(b.completed_time || '') ? b.completed_time : null;
+  let meter = null;
+  if (b.closing_meter != null && b.closing_meter !== '') {
+    meter = Number(b.closing_meter);
+    if (!Number.isFinite(meter)) return res.status(400).json({ error: 'Closing meter must be a number' });
+  }
+  const items = {};
+  if (b.items && typeof b.items === 'object' && !Array.isArray(b.items)) {
+    for (const [k, v] of Object.entries(b.items).slice(0, 60)) {
+      if (/^[a-z0-9_]{1,40}$/.test(k)) items[k] = v === true;
+    }
+  }
+  const megger = {};
+  if (b.megger && typeof b.megger === 'object') {
+    for (const k of WELL_PM_MEGGER_KEYS) {
+      const v = b.megger[k];
+      if (v == null || v === '') continue;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return res.status(400).json({ error: 'Megger readings must be numbers' });
+      megger[k] = n;
+    }
+  }
+  const notes = typeof b.notes === 'string' ? b.notes.trim() : '';
+  // Something has to be recorded: at least one step checked, or a note.
+  if (!Object.values(items).some(Boolean) && !notes) {
+    return res.status(400).json({ error: 'Check at least one step or enter a note' });
+  }
+  const operator = String(b.operator || req.user.initials || req.user.username || '').trim().slice(0, 40);
+  try {
+    const { rows: [well] } = await pool.query('SELECT common_name FROM wells WHERE well_id = $1', [wellId]);
+    if (!well) return res.status(404).json({ error: 'Well not found' });
+    const { rows } = await pool.query(
+      `INSERT INTO pm_records (pm_type, building, well_id, completed_date, completed_time,
+                               completed_by, checklist, notes, closing_meter)
+       VALUES ('wells', $1, $2, COALESCE($3::date, CURRENT_DATE), COALESCE($4::time, LOCALTIME(0)),
+               $5, $6, $7, $8) RETURNING pm_id, to_char(completed_date, 'YYYY-MM-DD') AS completed_date`,
+      [well.common_name, wellId, date, time, req.user.user_id,
+       JSON.stringify({ operator, items, megger }), notes || null, meter]);
     res.json(rows[0]);
   } catch (err) {
     handleErr(res, err);
@@ -6988,6 +8349,64 @@ app.put('/api/settings/running-wells', requireAuth, requireRole(...SUPERVISOR_RO
   }
 });
 
+// ── Time Off Settings ─────────────────────────────────────────────────────────
+// Who HR → Time Off Request emails go to: supervisor/admin user ids kept in
+// app_settings 'time_off_recipients'. Supervisor level picks them in Settings;
+// every user can read the resolved addresses, since the request form needs them.
+const TIME_OFF_KEY   = 'time_off_recipients';
+const TIME_OFF_ROLES = ['supervisor', 'admin'];
+
+async function timeOffSelectedIds() {
+  const { rows } = await pool.query('SELECT value FROM app_settings WHERE key = $1', [TIME_OFF_KEY]);
+  try {
+    const ids = rows.length ? JSON.parse(rows[0].value) : [];
+    return Array.isArray(ids) ? ids.map(Number).filter(Number.isInteger) : [];
+  } catch { return []; }
+}
+
+app.get('/api/settings/time-off', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  try {
+    const selected = new Set(await timeOffSelectedIds());
+    const { rows } = await pool.query(
+      `SELECT user_id, username, full_name, role, email FROM users
+       WHERE role = ANY($1) AND is_active IS NOT FALSE
+       ORDER BY COALESCE(full_name, username)`, [TIME_OFF_ROLES]);
+    res.json({ people: rows.map(u => ({ ...u, selected: selected.has(u.user_id) })) });
+  } catch (err) { handleErr(res, err); }
+});
+
+app.put('/api/settings/time-off', requireAuth, requireRole(...SUPERVISOR_ROLES), async (req, res) => {
+  const { user_ids } = req.body;
+  if (!Array.isArray(user_ids)) return res.status(400).json({ error: 'user_ids must be an array' });
+  const ids = [...new Set(user_ids.map(Number))];
+  if (!ids.every(Number.isInteger)) return res.status(400).json({ error: 'user_ids must be numbers' });
+  try {
+    // Only active supervisors/admins can be picked
+    const { rows } = await pool.query(
+      `SELECT user_id FROM users WHERE user_id = ANY($1) AND role = ANY($2) AND is_active IS NOT FALSE`,
+      [ids, TIME_OFF_ROLES]);
+    if (rows.length !== ids.length) return res.status(400).json({ error: 'Only active supervisors and admins can be picked' });
+    await pool.query(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [TIME_OFF_KEY, JSON.stringify(ids)]);
+    res.json({ ok: true });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Addresses for the request email: picked people who are still active
+// supervisors/admins and have an email on their user record.
+app.get('/api/time-off/recipients', requireAuth, async (req, res) => {
+  try {
+    const ids = await timeOffSelectedIds();
+    const { rows } = await pool.query(
+      `SELECT email FROM users
+       WHERE user_id = ANY($1) AND role = ANY($2) AND is_active IS NOT FALSE AND COALESCE(email, '') <> ''
+       ORDER BY COALESCE(full_name, username)`, [ids, TIME_OFF_ROLES]);
+    res.json({ emails: rows.map(r => r.email.trim()) });
+  } catch (err) { handleErr(res, err); }
+});
+
 // ── Water Orders ─────────────────────────────────────────────────────────────
 // Line definitions live here, not in the database, so labels and ordering can
 // change without a data migration and a request can never introduce a line.
@@ -7310,6 +8729,19 @@ app.get('/api/water-orders', requireAuth, async (req, res) => {
   if (!isValidIsoDate(date)) return res.status(400).json({ error: 'Invalid date' });
   try {
     res.json(await buildWaterOrder(date));
+  } catch (err) { handleErr(res, err); }
+});
+
+// The most recent saved order before a date (normally the day before), for the
+// entry form's "No Changes" button. Read-only; nothing is saved here.
+app.get('/api/water-orders/previous', requireAuth, async (req, res) => {
+  const date = String(req.query.date || '');
+  if (!isValidIsoDate(date)) return res.status(400).json({ error: 'Invalid date' });
+  try {
+    const { rows: [r] } = await pool.query(
+      `SELECT to_char(MAX(order_date), 'YYYY-MM-DD') AS d FROM water_orders WHERE order_date < $1`, [date]);
+    if (!r?.d) return res.status(404).json({ error: 'No earlier water order found' });
+    res.json({ ...(await buildWaterOrder(r.d)), source_date: r.d });
   } catch (err) { handleErr(res, err); }
 });
 
@@ -8078,6 +9510,550 @@ app.get('/api/scada/stream', requireAuth, requireScadaAccess, (req, res) => {
   push();
   const iv = setInterval(push, SCADA_CONFIG.pollMs || 5000);
   req.on('close', () => clearInterval(iv));
+});
+
+// ── SCADA Alarms ──────────────────────────────────────────────────────────────
+// SCADA Dashboard → Alarms. Setpoints live in scada_alarms (one row per plant
+// side + point; 0 = that alarm is off), every alarm is logged in scada_history.
+// A monitor reads the live PLC values every 5 s:
+//  - Analog points (FB / TR / AB level, building temp, A-side air PSI): an alarm
+//    is raised once the value has stayed at/above the high setpoint (or at/below
+//    the low one) for SCADA_ALARM_DELAY_MS. A missing value (no data for 5 min)
+//    never raises or clears anything.
+//  - Each pump's MTR.Cntrl.Fail and each side's Skid.Fail: alarm as soon as the
+//    bit turns true.
+// One open row per alarm_key until the condition clears (cleared_at). Pushover
+// messages walk the call list in Settings → SCADA Alarms: step 1 at once, then
+// each next step after its wait, re-sending to everyone already called (so the
+// earlier people keep getting it), then optionally repeat to all every N min.
+// Paging stops when the alarm is acknowledged in WaterMark or clears.
+// Acknowledging is WaterMark-only (Pushover's emergency-priority receipts are
+// not used); messages go out at Pushover priority 1 (high).
+const SCADA_ALARM_DELAY_MS  = 60 * 1000;
+const SCADA_ALARM_TICK_MS   = 5000;
+const SCADA_ALARM_SETTINGS_KEY = 'scada_alarm_settings';
+// Door intrusion: one armed time range for every plant, every day (Pacific).
+// Stored as {start:'HH:MM', end:'HH:MM', updated_by, updated_at}; both blank = off.
+const SCADA_DOOR_KEY = 'scada_door_schedule';
+const SCADA_DOOR_TAG = 'DoorIntrusion.State';          // <influxSite>.DoorIntrusion.State — false/0 = door open
+const SCADA_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const scadaDoorState = new Map();                     // site_id → { open: true|false|null, at }
+async function scadaDoorSchedule() {
+  const { rows } = await pool.query(`SELECT value FROM app_settings WHERE key = $1`, [SCADA_DOOR_KEY]);
+  try { return { start: '', end: '', ...JSON.parse(rows[0]?.value || '{}') }; } catch { return { start: '', end: '' }; }
+}
+const scadaHm = hm => { const [h, m] = String(hm).split(':').map(Number); return h * 60 + m; };
+const scadaPacificMinutes = (d = new Date()) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d).map(x => [x.type, x.value]));
+  return Number(p.hour) * 60 + Number(p.minute);
+};
+// Armed when now (Pacific) is in [start, end); a range past midnight wraps;
+// the same start and end = armed all day.
+function scadaDoorArmed(sch, d = new Date()) {
+  if (!SCADA_TIME_RE.test(sch.start || '') || !SCADA_TIME_RE.test(sch.end || '')) return false;
+  const now = scadaPacificMinutes(d), a = scadaHm(sch.start), b = scadaHm(sch.end);
+  return a === b ? true : a < b ? now >= a && now < b : now >= a || now < b;
+}
+const scadaHm12 = hm => { const [h, m] = hm.split(':').map(Number); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+// Booleans may come back as true/false, 1/0 or strings.
+const scadaBool = v => (v === true || v === 1 || v === '1' || v === 'true' || v === 'True' ? true
+  : v === false || v === 0 || v === '0' || v === 'false' || v === 'False' ? false
+  : typeof v === 'number' && isFinite(v) ? v >= 0.5 : null);
+const SCADA_PUSHOVER_TOKEN_KEY = 'scada_pushover_token';
+const PUSHOVER_API_URL = process.env.PUSHOVER_API_URL || 'https://api.pushover.net/1/messages.json';
+const SCADA_ALARM_ROLES = ['supervisor', 'admin'];   // Settings → SCADA Alarms
+// Point catalogue. aOnly: only the A side has this alarm.
+const SCADA_ALARM_POINTS = [
+  { point: 'FBLvl',  label: 'Forebay Level',    unit: 'ft',  high: true, low: true },
+  { point: 'TRLvl',  label: 'Trash Rack Level', unit: 'ft',  high: true, low: true },
+  { point: 'ABLvl',  label: 'Afterbay Level',   unit: 'ft',  high: true, low: true },
+  { point: 'InTmp',  label: 'Building Temp',    unit: '°F',  high: true, low: false },
+  { point: 'AirPSI', label: 'Air Pressure',     unit: 'psi', high: true, low: true, aOnly: true },
+];
+
+pool.query(`
+  CREATE TABLE IF NOT EXISTS scada_alarms (
+    alarm_id    SERIAL PRIMARY KEY,
+    site_id     TEXT NOT NULL,
+    point       TEXT NOT NULL,
+    high_sp     NUMERIC NOT NULL DEFAULT 0,
+    low_sp      NUMERIC NOT NULL DEFAULT 0,
+    updated_by  TEXT,
+    updated_at  TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (site_id, point)
+  )
+`).then(() => pool.query(`
+  CREATE TABLE IF NOT EXISTS scada_history (
+    history_id      SERIAL PRIMARY KEY,
+    alarm_key       TEXT NOT NULL,
+    site_id         TEXT,
+    plant           TEXT,
+    alarm_type      TEXT NOT NULL,
+    label           TEXT,
+    message         TEXT,
+    value           NUMERIC,
+    setpoint        NUMERIC,
+    triggered_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    cleared_at      TIMESTAMPTZ,
+    acknowledged_at TIMESTAMPTZ,
+    acknowledged_by TEXT,
+    notify          BOOLEAN NOT NULL DEFAULT true,
+    notify_step     INT NOT NULL DEFAULT -1,
+    next_notify_at  TIMESTAMPTZ,
+    notifications   JSONB NOT NULL DEFAULT '[]'::jsonb
+  )
+`)).then(() => pool.query(`CREATE INDEX IF NOT EXISTS scada_history_open ON scada_history (alarm_key) WHERE cleared_at IS NULL`))
+  .then(() => pool.query(`CREATE INDEX IF NOT EXISTS scada_history_time ON scada_history (triggered_at DESC)`))
+  .then(() => setInterval(scadaAlarmTick, SCADA_ALARM_TICK_MS))
+  .catch(err => console.error('Migration error (scada_alarms):', err.message));
+
+// Plants 1–7 with their A / B sides and the points each side can alarm on.
+function scadaAlarmPlants() {
+  if (!SCADA_CONFIG) return [];
+  const plants = new Map();
+  for (const site of SCADA_CONFIG.sites) {
+    const m = /^pp(\d+)([ab])$/.exec(site.id);
+    if (!m) continue;
+    const num = Number(m[1]), side = m[2].toUpperCase();
+    if (!plants.has(num)) plants.set(num, { num, name: `Pumping Plant ${num}`, sides: [] });
+    const sensors = site.sensors || SCADA_CONFIG.defaultSensors || [];
+    plants.get(num).sides.push({
+      site_id: site.id, side, name: site.name, influxSite: site.influxSite, pumps: site.pumps,
+      pumpLabels: site.pumpLabels || {},
+      points: [
+        ...SCADA_ALARM_POINTS.filter(p => sensors.includes(p.point) && (!p.aOnly || side === 'A')),
+        // A site's named Overview readings (scada-config.json "overviewRows", e.g.
+        // PP 7A's Downstream Level shown as CAWELO) get a high/low alarm under that name.
+        ...(site.overviewRows || [])
+          .filter(r => r.sensor && r.label && !SCADA_ALARM_POINTS.some(p => p.point === r.sensor))
+          .map(r => ({ point: r.sensor, label: r.label,
+            unit: r.unit || SCADA_CONFIG.sensorMeta?.[r.sensor]?.unit || '', high: true, low: true })),
+      ],
+    });
+  }
+  return [...plants.values()].sort((a, b) => a.num - b.num)
+    .map(p => ({ ...p, sides: p.sides.sort((a, b) => a.side.localeCompare(b.side)) }));
+}
+
+const scadaAlarmNum = v => (v == null || v === '' || !isFinite(Number(v)) ? 0 : Number(v));
+
+// Settings (cached; saving clears the cache)
+let _scadaAlarmCfg = null;
+const SCADA_ALARM_DEFAULTS = { enabled: false, accounts: [], steps: [], repeat_min: 15, app_url: '',
+  comm_enabled: true, comm_min: 15 };
+async function scadaAlarmSettings() {
+  if (_scadaAlarmCfg) return _scadaAlarmCfg;
+  const { rows } = await pool.query(`SELECT key, value FROM app_settings WHERE key = ANY($1)`,
+    [[SCADA_ALARM_SETTINGS_KEY, SCADA_PUSHOVER_TOKEN_KEY]]);
+  const get = k => rows.find(r => r.key === k)?.value;
+  let saved = {};
+  try { saved = JSON.parse(get(SCADA_ALARM_SETTINGS_KEY) || '{}'); } catch { saved = {}; }
+  const envToken = process.env.PUSHOVER_APP_TOKEN || process.env.PUSHOVER_TOKEN || '';
+  _scadaAlarmCfg = {
+    ...SCADA_ALARM_DEFAULTS, ...saved,
+    token: envToken || get(SCADA_PUSHOVER_TOKEN_KEY) || '',
+    token_source: envToken ? 'env' : (get(SCADA_PUSHOVER_TOKEN_KEY) ? 'settings' : null),
+  };
+  return _scadaAlarmCfg;
+}
+
+// Turns a fetch() network failure into something that says what went wrong —
+// fetch's own message is just "fetch failed" or "aborted due to timeout".
+function describeFetchError(e, url) {
+  let host = url;
+  try { host = new URL(url).host; } catch { /* keep url */ }
+  if (e?.name === 'TimeoutError' || e?.name === 'AbortError')
+    return `No answer from ${host} within 20 s — the server's outbound connection may be blocked or need a proxy`;
+  const c = e?.cause || e;
+  const list = Array.isArray(c?.errors) && c.errors.length ? c.errors : [c];   // AggregateError: one per address tried
+  const why = list.map(x => {
+    const code = x?.code || x?.name || 'error';
+    const addr = x?.address ? ` ${x.address}${x.port ? ':' + x.port : ''}` : '';
+    const hint = { ENOTFOUND: 'DNS lookup failed', EAI_AGAIN: 'DNS lookup timed out', ECONNREFUSED: 'connection refused',
+      ETIMEDOUT: 'connection timed out', UND_ERR_CONNECT_TIMEOUT: 'connection timed out', ENETUNREACH: 'network unreachable',
+      EHOSTUNREACH: 'host unreachable', ECONNRESET: 'connection reset', SELF_SIGNED_CERT_IN_CHAIN: 'certificate not trusted (proxy/firewall inspecting HTTPS?)',
+      UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'certificate not trusted (proxy/firewall inspecting HTTPS?)' }[code];
+    return `${hint || x?.message || code} (${code}${addr})`;
+  });
+  return `Could not reach ${host}: ${[...new Set(why)].join('; ')}`;
+}
+
+async function pushoverSend(token, account, msg) {
+  const body = new URLSearchParams({
+    token, user: account.user_key, title: msg.title.slice(0, 250), message: msg.message.slice(0, 1024),
+    priority: '1', timestamp: String(Math.floor((msg.at || Date.now()) / 1000)),
+  });
+  if (account.device) body.set('device', account.device);
+  if (msg.url) { body.set('url', msg.url); body.set('url_title', 'Open WaterMark to acknowledge'); }
+  let r;
+  try { r = await fetch(PUSHOVER_API_URL, { method: 'POST', body, signal: AbortSignal.timeout(20000) }); }
+  catch (e) { throw new Error(describeFetchError(e, PUSHOVER_API_URL)); }
+  let j = {};
+  try { j = await r.json(); } catch { /* not JSON */ }
+  if (!r.ok || j.status !== 1) throw new Error((j.errors || []).join('; ') || `Pushover HTTP ${r.status}`);
+}
+
+// Sends step k of the call list for one open alarm row (and everyone before
+// it), logs it in notifications and schedules the next step / repeat.
+async function scadaAlarmNotify(row, k, cfg) {
+  const steps = (cfg.steps || []).filter(s => cfg.accounts.some(a => a.id === s.account_id));
+  if (!steps.length || !cfg.token) {
+    await pool.query(`UPDATE scada_history SET next_notify_at = NULL,
+        notifications = notifications || $2::jsonb WHERE history_id = $1`,
+      [row.history_id, JSON.stringify([{ at: new Date().toISOString(), step: 0, sent: [],
+        error: !cfg.token ? 'No Pushover app token set' : 'No one on the call list' }])]);
+    return;
+  }
+  k = Math.min(k, steps.length - 1);
+  const repeat = row.notify_step >= k && row.notify_step >= 0;     // past the last step
+  const ids = [...new Set(steps.slice(0, k + 1).map(s => s.account_id))];
+  const mins = Math.max(0, Math.round((Date.now() - new Date(row.triggered_at).getTime()) / 60000));
+  const msg = {
+    title: `${row.plant || ''} · ${row.label}`.replace(/^ · /, ''),
+    message: (k > 0 || repeat ? `Not acknowledged after ${mins} min. ` : '') + row.message,
+    url: cfg.app_url || '', at: new Date(row.triggered_at).getTime(),
+  };
+  const sent = [], failed = [];
+  for (const id of ids) {
+    const acct = cfg.accounts.find(a => a.id === id);
+    try { await pushoverSend(cfg.token, acct, msg); sent.push(acct.name); }
+    catch (e) { failed.push(`${acct.name}: ${e.message}`); }
+  }
+  const nextMin = k + 1 < steps.length ? Number(steps[k + 1].wait_min) || 0
+                : Number(cfg.repeat_min) > 0 ? Number(cfg.repeat_min) : null;
+  await pool.query(`
+    UPDATE scada_history SET notify_step = $2,
+      next_notify_at = CASE WHEN $3::numeric IS NULL THEN NULL ELSE NOW() + ($3::numeric * INTERVAL '1 minute') END,
+      notifications = notifications || $4::jsonb
+    WHERE history_id = $1`,
+    [row.history_id, k, nextMin, JSON.stringify([{ at: new Date().toISOString(), step: k + 1, repeat, sent,
+      ...(failed.length ? { error: failed.join('; ') } : {}) }])]);
+  if (failed.length) console.warn(`SCADA alarm ${row.history_id}: Pushover failed — ${failed.join('; ')}`);
+}
+
+const scadaAlarmPending = new Map();   // alarm_key → ms the condition was first seen
+// Lost communication: the newest data time seen per plant side (any of its
+// alarm tags). Starts at server start, so a side that is already silent at boot
+// alarms comm_min after the restart rather than at once. When every side is
+// silent (InfluxDB or the pollers down) one "all plants" alarm is raised
+// instead of one per side.
+const SCADA_BOOT_MS = Date.now();
+const scadaLastSeen = new Map();       // site_id → ms of its newest value
+let scadaAllLostAt = 0;                // last tick every side was silent
+const SCADA_COMM_RECOVER_MS = 120000;  // after an all-plants outage, wait this long before alarming single sides
+let _scadaAlarmBusy = false;
+async function scadaAlarmTick() {
+  if (_scadaAlarmBusy || !SCADA_CONFIG || !getInfluxQuery()) return;
+  _scadaAlarmBusy = true;
+  try {
+    const cfg = await scadaAlarmSettings();
+    const plants = scadaAlarmPlants();
+    const { rows: sps } = await pool.query(`SELECT site_id, point, high_sp, low_sp FROM scada_alarms`);
+    const spOf = (site, point) => sps.find(r => r.site_id === site && r.point === point) || { high_sp: 0, low_sp: 0 };
+
+    // Every condition to check: { key, active (true/false/null = unknown), delay, ... }
+    const conds = [], tags = [];
+    for (const plant of plants) for (const s of plant.sides) {
+      for (const p of s.points) tags.push(`${s.influxSite}.${p.point}.SCL.PV`);
+      for (const pump of s.pumps) tags.push(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
+      tags.push(`${s.influxSite}.Skid.Fail`);
+      tags.push(`${s.influxSite}.${SCADA_DOOR_TAG}`);
+    }
+    const doorSch = await scadaDoorSchedule();
+    const doorArmed = scadaDoorArmed(doorSch);
+    let cur = {};
+    try { cur = await scadaGetCurrent(tags); }
+    catch (e) { console.warn('SCADA alarm check: InfluxDB query failed —', e.message); }   // counts as no data
+    const val = t => (cur[t] && cur[t].v != null && isFinite(Number(cur[t].v)) ? Number(cur[t].v) : null);
+    const fmt = (v, unit) => `${unit === '°F' ? Math.round(v) : Number(v).toFixed(2)} ${unit}`;
+    for (const plant of plants) for (const s of plant.sides) {
+      const plantName = `PP ${plant.num}${s.side}`;
+      for (const p of s.points) {
+        const v = val(`${s.influxSite}.${p.point}.SCL.PV`);
+        const sp = spOf(s.site_id, p.point);
+        const hi = Number(sp.high_sp) || 0, lo = p.low ? Number(sp.low_sp) || 0 : 0;
+        const base = { site_id: s.site_id, plant: plantName, value: v, delay: SCADA_ALARM_DELAY_MS };
+        const type = p.point === 'InTmp' ? 'temp' : p.point === 'AirPSI' ? 'psi' : 'level';
+        conds.push({ ...base, key: `${s.site_id}:${p.point}:high`, alarm_type: `high_${type}`, setpoint: hi,
+          label: `High ${p.label}`, active: !hi ? false : v == null ? null : v >= hi,
+          message: v == null ? '' : `${plantName} ${p.label} ${fmt(v, p.unit)} — at or above the high set point of ${fmt(hi, p.unit)}.` });
+        if (p.low) conds.push({ ...base, key: `${s.site_id}:${p.point}:low`, alarm_type: `low_${type}`, setpoint: lo,
+          label: `Low ${p.label}`, active: !lo ? false : v == null ? null : v <= lo,
+          message: v == null ? '' : `${plantName} ${p.label} ${fmt(v, p.unit)} — at or below the low set point of ${fmt(lo, p.unit)}.` });
+      }
+      for (const pump of s.pumps) {
+        const v = val(`${s.influxSite}.${pump}.MTR.Cntrl.Fail`);
+        const lbl = s.pumpLabels[pump] || pump;
+        conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:${pump}:mtrfail`, alarm_type: 'motor_fail',
+          label: `Pump ${lbl} Motor Control Fail`, value: v, setpoint: null, delay: 0,
+          active: v == null ? null : v >= 0.5,
+          message: `${plantName} Pump ${lbl} — MTR.Cntrl.Fail is on.` });
+      }
+      const sv = val(`${s.influxSite}.Skid.Fail`);
+      conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:skidfail`, alarm_type: 'skid_fail',
+        label: 'Skid Fail', value: sv, setpoint: null, delay: 0, active: sv == null ? null : sv >= 0.5,
+        message: `${plantName} — Skid.Fail is on.` });
+      // Door intrusion: State false = door open. Alarms at once while armed (also a
+      // door still open when the armed time starts) and latches: it stays open and
+      // keeps paging until acknowledged, even if the door is shut again.
+      const dRaw = cur[`${s.influxSite}.${SCADA_DOOR_TAG}`];
+      const closed = dRaw ? scadaBool(dRaw.v) : null;
+      const doorOpen = closed == null ? null : !closed;
+      scadaDoorState.set(s.site_id, { open: doorOpen, at: dRaw?.t || null });
+      conds.push({ site_id: s.site_id, plant: plantName, key: `${s.site_id}:door`, alarm_type: 'door_intrusion',
+        label: 'Door Intrusion', value: null, setpoint: null, delay: 0, latch: true,
+        active: !doorArmed ? false : doorOpen,
+        message: `${plantName} — a door is open during armed hours (${doorArmed ? `${scadaHm12(doorSch.start)} – ${scadaHm12(doorSch.end)}` : ''}).` });
+    }
+
+    // Lost communication (Settings → SCADA Alarms: on/off and minutes)
+    const commMs = (Number(cfg.comm_min) || 15) * 60000;
+    const sides = plants.flatMap(pl => pl.sides.map(s => ({ ...s, plantName: `PP ${pl.num}${s.side}` })));
+    const lost = [];
+    for (const s of sides) {
+      const prefix = `${s.influxSite}.`;
+      const newest = Math.max(SCADA_BOOT_MS, scadaLastSeen.get(s.site_id) || 0,
+        ...Object.entries(cur).filter(([t]) => t.startsWith(prefix)).map(([, o]) => Number(o.t) || 0));
+      scadaLastSeen.set(s.site_id, newest);
+      if (Date.now() - newest >= commMs) lost.push({ s, newest });
+    }
+    const allLost = sides.length > 1 && lost.length === sides.length;
+    const ago = ms => new Date(ms).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const commOn = cfg.comm_enabled !== false;
+    if (allLost) scadaAllLostAt = Date.now();
+    const recovering = Date.now() - scadaAllLostAt < SCADA_COMM_RECOVER_MS;
+    for (const s of sides) {
+      const l = lost.find(x => x.s.site_id === s.site_id);
+      // While every side is silent the one "All plants" alarm covers it: single-side
+      // alarms already open stay open, no new ones start (null = leave as is). Just
+      // after that outage ends, sides still silent get a grace period, since pollers
+      // come back a few seconds apart.
+      const active = !commOn ? false : !l ? false : (allLost || recovering) ? null : true;
+      conds.push({ site_id: s.site_id, plant: s.plantName, key: `${s.site_id}:comm`, alarm_type: 'comm_loss',
+        label: 'Lost Communication', value: null, setpoint: null, delay: 0, active,
+        message: l ? `${s.plantName} — no SCADA data for ${Math.round((Date.now() - l.newest) / 60000)} min (last data ${ago(l.newest)}).` : '' });
+    }
+    const newestAll = Math.max(0, ...lost.map(l => l.newest));
+    conds.push({ site_id: null, plant: 'All plants', key: 'all:comm', alarm_type: 'comm_loss', label: 'Lost Communication',
+      value: null, setpoint: null, delay: 0, active: commOn && allLost,
+      message: allLost ? `No SCADA data from any pumping plant for ${Math.round((Date.now() - newestAll) / 60000)} min `
+        + `(last data ${ago(newestAll)}). InfluxDB or the PLC pollers may be down.` : '' });
+
+    const { rows: open } = await pool.query(`SELECT * FROM scada_history WHERE cleared_at IS NULL`);
+    const openByKey = new Map(open.map(r => [r.alarm_key, r]));
+    const now = Date.now();
+    for (const c of conds) {
+      if (c.active === null) { scadaAlarmPending.delete(c.key); continue; }       // no data: leave as is
+      if (!c.active) {
+        scadaAlarmPending.delete(c.key);
+        const o = openByKey.get(c.key);
+        // Latching alarms (door intrusion) only clear once acknowledged.
+        if (o && !(c.latch && !o.acknowledged_at))
+          await pool.query(`UPDATE scada_history SET cleared_at = NOW(), next_notify_at = NULL WHERE history_id = $1`, [o.history_id]);
+        continue;
+      }
+      if (openByKey.has(c.key)) continue;
+      if (c.delay) {
+        const since = scadaAlarmPending.get(c.key) ?? now;
+        scadaAlarmPending.set(c.key, since);
+        if (now - since < c.delay) continue;
+      }
+      scadaAlarmPending.delete(c.key);
+      const { rows: [row] } = await pool.query(`
+        INSERT INTO scada_history (alarm_key, site_id, plant, alarm_type, label, message, value, setpoint, notify, next_notify_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $9 THEN NOW() END) RETURNING *`,
+        [c.key, c.site_id, c.plant, c.alarm_type, c.label, c.message, c.value, c.setpoint, !!cfg.enabled]);
+      console.log(`SCADA alarm: ${c.plant} ${c.label}${cfg.enabled ? '' : ' (notifications off)'}`);
+      openByKey.set(c.key, row);
+    }
+
+    // Pushover: anything due (new alarms are due at once)
+    if (cfg.enabled) {
+      const { rows: due } = await pool.query(`
+        SELECT * FROM scada_history WHERE notify AND cleared_at IS NULL AND acknowledged_at IS NULL
+          AND next_notify_at IS NOT NULL AND next_notify_at <= NOW() ORDER BY triggered_at`);
+      for (const r of due) await scadaAlarmNotify(r, r.notify_step + 1, cfg);
+    }
+  } catch (err) {
+    console.error('SCADA alarm check failed:', err.message);
+  } finally {
+    _scadaAlarmBusy = false;
+  }
+}
+
+const SCADA_HISTORY_COLS = `history_id, alarm_key, site_id, plant, alarm_type, label, message, value, setpoint,
+  triggered_at, cleared_at, acknowledged_at, acknowledged_by, notify, notifications`;
+
+// Alarms tab: setpoints, open / unacknowledged alarms and the recent log.
+app.get('/api/scada/alarms', requireAuth, requireScadaAccess, async (req, res) => {
+  if (!SCADA_CONFIG) return res.status(503).json({ error: 'SCADA not configured' });
+  try {
+    const cfg = await scadaAlarmSettings();
+    const { rows: sps } = await pool.query(`SELECT site_id, point, high_sp, low_sp, updated_by, updated_at FROM scada_alarms`);
+    const plants = scadaAlarmPlants().map(p => ({ num: p.num, name: p.name,
+      sides: p.sides.map(s => ({ site_id: s.site_id, side: s.side, name: s.name,
+        points: s.points.map(pt => {
+          const sp = sps.find(r => r.site_id === s.site_id && r.point === pt.point);
+          return { point: pt.point, label: pt.label, unit: pt.unit, high: pt.high, low: pt.low,
+            high_sp: sp ? Number(sp.high_sp) : 0, low_sp: sp ? Number(sp.low_sp) : 0,
+            updated_by: sp?.updated_by || null, updated_at: sp?.updated_at || null };
+        }),
+        door: scadaDoorState.get(s.site_id)?.open ?? null })) }));
+    const doorSch = await scadaDoorSchedule();
+    const { rows: active } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
+      WHERE cleared_at IS NULL OR acknowledged_at IS NULL ORDER BY triggered_at DESC LIMIT 200`);
+    const { rows: recent } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
+      ORDER BY triggered_at DESC LIMIT 100`);
+    res.json({ enabled: !!cfg.enabled, ready: !!cfg.token && (cfg.steps || []).length > 0,
+      influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000,
+      comm_enabled: cfg.comm_enabled !== false, comm_min: Number(cfg.comm_min) || 15,
+      door: { start: doorSch.start || '', end: doorSch.end || '', updated_by: doorSch.updated_by || null,
+        updated_at: doorSch.updated_at || null, armed: scadaDoorArmed(doorSch) },
+      plants, active, recent });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Door intrusion armed time range (anyone with SCADA access, like set points).
+// Both blank = door alarms off; start = end = armed all day.
+app.put('/api/scada/alarms/door-schedule', requireAuth, requireScadaAccess, async (req, res) => {
+  const start = String(req.body?.start ?? '').trim(), end = String(req.body?.end ?? '').trim();
+  if ((start || end) && !(SCADA_TIME_RE.test(start) && SCADA_TIME_RE.test(end)))
+    return res.status(400).json({ error: 'Enter both a start and an end time (or leave both blank to turn door alarms off)' });
+  const val = { start, end, updated_by: req.user.full_name || req.user.username, updated_at: new Date().toISOString() };
+  try {
+    await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_DOOR_KEY, JSON.stringify(val)]);
+    res.json({ ...val, armed: scadaDoorArmed(val) });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Save setpoints (anyone with SCADA access). 0 or blank = that alarm is off.
+app.put('/api/scada/alarms/setpoints', requireAuth, requireScadaAccess, async (req, res) => {
+  const list = Array.isArray(req.body?.setpoints) ? req.body.setpoints : [];
+  const valid = new Map();
+  for (const p of scadaAlarmPlants()) for (const s of p.sides) for (const pt of s.points) valid.set(`${s.site_id}:${pt.point}`, pt);
+  const rows = [];
+  for (const sp of list) {
+    const pt = valid.get(`${sp?.site_id}:${sp?.point}`);
+    if (!pt) return res.status(400).json({ error: 'Unknown alarm point' });
+    const hi = scadaAlarmNum(sp.high_sp), lo = pt.low ? scadaAlarmNum(sp.low_sp) : 0;
+    if (Math.abs(hi) > 100000 || Math.abs(lo) > 100000) return res.status(400).json({ error: 'Set point out of range' });
+    if (hi && lo && lo >= hi) return res.status(400).json({ error: `${pt.label}: the low set point must be below the high one` });
+    rows.push([sp.site_id, sp.point, hi, lo]);
+  }
+  if (!rows.length) return res.status(400).json({ error: 'Nothing to save' });
+  const who = req.user.full_name || req.user.username;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const [site, point, hi, lo] of rows) {
+      await client.query(`
+        INSERT INTO scada_alarms (site_id, point, high_sp, low_sp, updated_by, updated_at)
+        VALUES ($1,$2,$3,$4,$5,NOW())
+        ON CONFLICT (site_id, point) DO UPDATE SET high_sp = EXCLUDED.high_sp, low_sp = EXCLUDED.low_sp,
+          updated_by = EXCLUDED.updated_by, updated_at = NOW()
+        WHERE scada_alarms.high_sp IS DISTINCT FROM EXCLUDED.high_sp OR scada_alarms.low_sp IS DISTINCT FROM EXCLUDED.low_sp`,
+        [site, point, hi, lo, who]);
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (err) { await client.query('ROLLBACK').catch(() => {}); handleErr(res, err); }
+  finally { client.release(); }
+});
+
+// Acknowledge one alarm, or all open ones (id = 'all'). Anyone with SCADA access.
+app.post('/api/scada/alarms/:id/ack', requireAuth, requireScadaAccess, async (req, res) => {
+  const all = req.params.id === 'all';
+  const id = parseInt(req.params.id, 10);
+  if (!all && !(id > 0)) return res.status(400).json({ error: 'Invalid id' });
+  const who = req.user.full_name || req.user.username;
+  try {
+    const { rows } = await pool.query(`
+      UPDATE scada_history SET acknowledged_at = NOW(), acknowledged_by = $1, next_notify_at = NULL
+      WHERE acknowledged_at IS NULL AND ${all ? 'TRUE' : 'history_id = $2'}
+      RETURNING history_id`, all ? [who] : [who, id]);
+    if (!all && !rows.length) {
+      const { rows: [r] } = await pool.query(`SELECT acknowledged_by FROM scada_history WHERE history_id = $1`, [id]);
+      if (!r) return res.status(404).json({ error: 'Alarm not found' });
+      return res.json({ ok: true, already: true, acknowledged_by: r.acknowledged_by });
+    }
+    res.json({ ok: true, count: rows.length });
+  } catch (err) { handleErr(res, err); }
+});
+
+// ── Settings → SCADA Alarms (supervisor / admin) ──
+const PUSHOVER_KEY_RE = /^[A-Za-z0-9]{30}$/;
+app.get('/api/settings/scada-alarms', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  try {
+    const { token, ...cfg } = await scadaAlarmSettings();
+    res.json({ ...cfg, token_set: !!token, token_hint: token ? `…${token.slice(-4)}` : '' });
+  } catch (err) { handleErr(res, err); }
+});
+
+function scadaAlarmCleanSettings(b) {
+  const err = m => { const e = new Error(m); e.status = 400; throw e; };
+  const accounts = (Array.isArray(b.accounts) ? b.accounts : []).map(a => {
+    const name = String(a?.name || '').trim().slice(0, 60);
+    const user_key = String(a?.user_key || '').trim();
+    const device = String(a?.device || '').trim();
+    const id = String(a?.id || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) err('Bad account id');
+    if (!name) err('Each Pushover account needs a name');
+    if (!PUSHOVER_KEY_RE.test(user_key)) err(`${name}: a Pushover user or group key is 30 letters and numbers`);
+    if (device && !/^[A-Za-z0-9_-]{1,25}$/.test(device)) err(`${name}: device names are letters, numbers, - and _ (25 max)`);
+    return { id, name, user_key, device };
+  });
+  if (accounts.length > 30) err('Too many accounts');
+  if (new Set(accounts.map(a => a.id)).size !== accounts.length) err('Duplicate account id');
+  const steps = (Array.isArray(b.steps) ? b.steps : []).map((s, i) => {
+    if (!accounts.some(a => a.id === s?.account_id)) err(`Call order step ${i + 1}: choose an account`);
+    const wait = i === 0 ? 0 : Number(s.wait_min);
+    if (i > 0 && (!Number.isInteger(wait) || wait < 1 || wait > 240)) err(`Call order step ${i + 1}: wait 1–240 minutes`);
+    return { account_id: s.account_id, wait_min: wait };
+  });
+  if (steps.length > 20) err('Too many call order steps');
+  const repeat = Number(b.repeat_min ?? 0);
+  if (!Number.isInteger(repeat) || repeat < 0 || repeat > 240) err('Repeat: 0–240 minutes');
+  const app_url = String(b.app_url || '').trim();
+  if (app_url && !/^https?:\/\/[^\s]{1,200}$/.test(app_url)) err('WaterMark address must start with http:// or https://');
+  const comm_min = Number(b.comm_min ?? 15);
+  if (!Number.isInteger(comm_min) || comm_min < 5 || comm_min > 240) err('Lost communication: 5–240 minutes');
+  return { enabled: !!b.enabled, accounts, steps, repeat_min: repeat, app_url, comm_enabled: b.comm_enabled !== false, comm_min };
+}
+
+app.put('/api/settings/scada-alarms', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  let clean;
+  try { clean = scadaAlarmCleanSettings(req.body || {}); }
+  catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  const token = String(req.body?.token || '').trim();
+  if (token && !PUSHOVER_KEY_RE.test(token)) return res.status(400).json({ error: 'A Pushover app token is 30 letters and numbers' });
+  try {
+    await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_ALARM_SETTINGS_KEY, JSON.stringify(clean)]);
+    if (token) await pool.query(`INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`, [SCADA_PUSHOVER_TOKEN_KEY, token]);
+    _scadaAlarmCfg = null;
+    const { token: t, ...cfg } = await scadaAlarmSettings();
+    res.json({ ...cfg, token_set: !!t, token_hint: t ? `…${t.slice(-4)}` : '' });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Test message to one account. Uses the token typed in (not yet saved) if given.
+app.post('/api/settings/scada-alarms/test', requireAuth, requireRole(...SCADA_ALARM_ROLES), async (req, res) => {
+  const cfg = await scadaAlarmSettings().catch(() => null);
+  const token = String(req.body?.token || '').trim() || cfg?.token;
+  const user_key = String(req.body?.user_key || '').trim();
+  const device = String(req.body?.device || '').trim();
+  if (!token) return res.status(400).json({ error: 'Enter the Pushover app token first' });
+  if (!PUSHOVER_KEY_RE.test(token)) return res.status(400).json({ error: 'A Pushover app token is 30 letters and numbers' });
+  if (!PUSHOVER_KEY_RE.test(user_key)) return res.status(400).json({ error: 'A Pushover user key is 30 letters and numbers' });
+  if (device && !/^[A-Za-z0-9_-]{1,25}$/.test(device)) return res.status(400).json({ error: 'Bad device name' });
+  try {
+    await pushoverSend(token, { user_key, device }, { title: 'WaterMark test alarm',
+      message: `Test from SCADA Alarms settings, sent by ${req.user.full_name || req.user.username}.`, url: cfg?.app_url || '' });
+    res.json({ ok: true });
+  } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────

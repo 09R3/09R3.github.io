@@ -733,7 +733,10 @@ input[type="date"].ctrl-input { min-height: 44px; }
 .rr-input:focus  { border-color: var(--accent); }
 .rr-input.calc   { color: var(--text-dim); background: var(--bg); cursor: default; }
 .rr-input.prev   { color: var(--text-dim); background: var(--bg); cursor: default; }
-.rr-input.neg    { color: var(--red-light); }
+/* Pumping Plant Diff box: went backwards, or an hour meter gained > 24 h.
+   Red box, normal text colour for the theme. */
+.rr-input.rr-bad { color: var(--text); background: #8e2424; border-color: var(--red-light); font-weight: 600; }
+[data-theme="light"] .rr-input.rr-bad { background: #f6c1c1; border-color: var(--red); }
 
 .rr-notes-wrap {
   flex: 1;
@@ -1070,6 +1073,9 @@ input[type="date"].ctrl-input { min-height: 44px; }
   height: 100%; background: var(--accent); border-radius: 2px;
 }
 
+.to-person-meta { display: block; font-size: 0.78rem; color: var(--text-dim); }
+.to-no-email { opacity: .55; }
+
 .settings-menu-label {
   font-size: 0.72rem;
   font-weight: 600;
@@ -1358,9 +1364,10 @@ input[type="date"].ctrl-input { min-height: 44px; }
   min-width: 130px;
   text-align: center;
 }
+/* Reports use the full width of the browser; wide tables still scroll
+   sideways inside .report-scroll on a phone. */
 .report-card {
   padding: 16px;
-  max-width: 700px;
   margin: 0 auto;
   overflow-x: hidden;
 }
@@ -1496,7 +1503,9 @@ input[type="date"].ctrl-input { min-height: 44px; }
 .canal-month-table td.cm-note { white-space: normal; min-width: 160px; color: var(--text-dim); font-size: 0.8rem; }
 /* Repeated (no reading that day) rows recede; the starting row is the baseline. */
 .canal-month-table tr.cm-carried td { color: var(--text-dim); }
-.canal-month-table tr.cm-start td { font-style: italic; background: var(--surface2); }
+.canal-month-table tr.cm-start td,
+.canal-month-table tr.cm-next td { font-style: italic; background: var(--surface2); }
+.canal-month-table tfoot tr.canal-month-span td { border-top: 1px solid var(--border); font-weight: 600; }
 .canal-month-table tfoot td {
   font-weight: 700; border-top: 2px solid var(--border); border-bottom: none;
 }
@@ -2875,13 +2884,16 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .uptool-preview-body img { max-width: 100%; max-height: 60vh; border-radius: 6px; }
 .uptool-pdf-msg { text-align: center; color: var(--text-dim); }
 
-/* ── Attachment full-screen image preview ────────────────────────────────── */
-#att-preview-modal { padding: 0 !important; align-items: stretch; justify-content: stretch; }
+/* ── Attachment image preview: a near-full-screen popup ──────────────────── */
+#att-preview-modal { padding: 12px !important; align-items: center; justify-content: center; z-index: 450; } /* over other modals, under the toast (500) */
 #att-preview-modal .modal-card {
   max-width: none; max-height: none;
-  width: 100vw; height: 100dvh;
-  border-radius: 0;
+  width: 100%; height: 100%;
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex; flex-direction: column;
 }
+#att-preview-modal .modal-body { flex: 1; min-height: 0; }
 #att-preview-modal .modal-header { padding: 10px 16px; }
 #att-preview-modal .modal-header h2 { font-size: 0.85rem; font-weight: 500; }
 #att-preview-modal .modal-body {
@@ -3763,6 +3775,8 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 }
 .tor-add-row .form-group { margin-bottom: 0; }
 .tor-add-btn { flex-shrink: 0; white-space: nowrap; }
+#tor-submit-btn:disabled { opacity: .45; cursor: not-allowed; }
+.tor-send-hint { font-size: 0.8rem; color: var(--text-dim); margin-top: 6px; }
 .tor-ranges-list {
   margin-bottom: 14px;
   border: 1px solid var(--border);
@@ -4156,6 +4170,21 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
   .scada-sensor-tile { padding: 8px 6px; }
 }
 
+/* ── Trends: collapsible tag groups ──────────────────────────────────────── */
+.scada-trend-groups { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.scada-trend-group { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.scada-trend-group > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px; min-height: 44px; cursor: pointer; list-style: none;
+  font-size: 0.82rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim);
+}
+.scada-trend-group > summary::-webkit-details-marker { display: none; }
+.scada-trend-group > summary::after { content: '\25B8'; font-size: 0.8rem; transition: transform var(--transition); }
+.scada-trend-group[open] > summary::after { transform: rotate(90deg); }
+.scada-trend-group > summary > span:first-child { flex: 1; }
+.scada-trend-count { font-size: 0.72rem; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--accent); }
+.scada-trend-group .scada-trend-chips { padding: 0 10px 10px; margin: 0; }
+
 /* ── Flow steps (plant page) ─────────────────────────────────────────────── */
 .scada-steps-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 16px 0 8px; flex-wrap: wrap; }
 .scada-steps-sub { font-size: 0.72rem; color: var(--text-dim); }
@@ -4410,7 +4439,9 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 }
 .spray-chip.warn { color: var(--text); border-color: var(--yellow); }
 .spray-wrap {
-  position: relative; overflow: hidden;
+  /* isolate: Leaflet panes and the sheets (z-index 400–1100) stay inside the
+     map, so app modals (z-index 300+) open on top of it, not behind */
+  position: relative; overflow: hidden; isolation: isolate;
   height: calc(100dvh - var(--header-h) - 150px); min-height: 420px;
   border: 1px solid var(--border); border-radius: var(--radius);
 }
@@ -4512,3 +4543,264 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .spray-h-meta { grid-column: 2; color: var(--text-dim); font-size: 0.82rem; }
 .spray-file-btn { display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .spray-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ── Daily Summary report ───────────────────────────────────────────────── */
+.ds-card .report-section-title { margin-top: 14px; }
+.ds-state { font-size: 0.8rem; color: var(--text-dim); text-align: center; margin-bottom: 10px; }
+.ds-state-preview { color: var(--yellow); }
+.ds-flags { border-radius: var(--radius-sm); padding: 8px 10px; margin-bottom: 8px; font-size: 0.85rem; }
+.ds-flags-ok { background: rgba(46,125,50,0.12); color: var(--green); font-weight: 600; }
+.ds-flags-warn { background: rgba(245,127,23,0.12); border: 1px solid var(--yellow); }
+.ds-flags-head { font-weight: 700; color: var(--yellow); margin-bottom: 4px; }
+.ds-flags ul { margin: 0; padding-left: 18px; }
+.ds-flags li { margin: 2px 0; line-height: 1.35; }
+.ds-counts { font-size: 0.78rem; color: var(--text-dim); }
+.ds-table td { vertical-align: top; }
+.ds-flag-row td { background: rgba(245,127,23,0.10); }
+.ds-flag-line td { font-size: 0.76rem; color: var(--yellow); padding-top: 0; }
+.ds-dim { font-size: 0.75rem; color: var(--text-dim); }
+.ds-mark { font-size: 0.68rem; font-weight: 700; color: var(--accent); white-space: nowrap; }
+.ds-note { font-size: 0.74rem; color: var(--text-dim); margin-top: 10px; line-height: 1.4; }
+.ds-sec-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ds-link-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.ds-link-label { font-weight: 600; font-size: 0.88rem; margin-bottom: 4px; }
+.ds-link-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ds-link-chip { display: inline-flex; align-items: center; gap: 4px; background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 999px; padding: 3px 4px 3px 10px; font-size: 0.8rem; }
+.ds-link-chip button { background: none; border: 0; color: var(--text-dim); font-size: 1rem; cursor: pointer; padding: 0 4px; min-height: 28px; }
+.ds-link-add { flex: 1 1 180px; min-width: 0; max-width: 280px; padding-top: 6px; padding-bottom: 6px; font-size: 0.85rem; }
+.ds-refresh-box { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  border: 1px solid var(--accent); background: rgba(33,150,243,0.10); border-radius: var(--radius-sm);
+  padding: 8px 10px; margin-bottom: 8px; font-size: 0.85rem; }
+.ds-refresh-box .btn { min-height: 40px; flex-shrink: 0; }
+.ds-refresh-log { font-size: 0.8rem; color: var(--accent); text-align: center; margin: -4px 0 10px; line-height: 1.4; }
+.ds-table tfoot td { font-weight: 700; border-top: 2px solid var(--border); border-bottom: none; }
+.ms-flag-day { font-weight: 700; font-size: 0.8rem; margin: 6px 0 2px; color: var(--text); }
+.ms-flag-day:first-of-type { margin-top: 2px; }
+.ms-repeat { display: flex; flex-wrap: wrap; gap: 6px; }
+.ms-repeat-chip { background: var(--surface2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 0.8rem; }
+.ms-repeat-chip strong { color: var(--yellow); margin-left: 4px; }
+.sum-set-head { font-weight: 700; font-size: 0.85rem; margin: 14px 0 4px; color: var(--accent); }
+.sum-set-head:first-child { margin-top: 0; }
+.sum-set-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0;
+  border-bottom: 1px solid var(--border); font-size: 0.85rem; }
+.sum-set-row label { flex: 1; min-width: 0; }
+.sum-set-in { display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap; color: var(--text-dim); }
+.sum-set-in input[type=number] { width: 80px; }
+.sum-unit { width: 2.4em; }
+.sum-set-in input[type=time] { width: 120px; }
+
+/* ── Canal reading edit (History → ✎) ─────────────────────────────────── */
+.hist-actions { white-space: nowrap; }
+.hist-edit-btn {
+  background: none; border: none; cursor: pointer; color: var(--accent);
+  font-size: 1.05rem; padding: 2px 6px; min-width: 32px; min-height: 32px; line-height: 1;
+}
+.hist-adj-tag { font-size: 0.68rem; font-weight: 700; font-style: normal; color: var(--accent); }
+.hist-has-adj td { border-bottom: none !important; }
+.hist-adj-row td { padding-top: 0 !important; }
+.hist-adj { position: sticky; left: 0; max-width: min(440px, calc(100vw - 72px)); font-style: normal; }
+.hist-adj summary { cursor: pointer; font-size: 0.74rem; color: var(--accent); }
+.hist-adj-note { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.74rem; color: var(--text-dim); margin-top: 4px; }
+.ce-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ce-hint { font-size: 0.74rem; color: var(--text-dim); margin-top: 4px; }
+.ce-stamp { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 4px; }
+.req-star { color: var(--red-light); }
+
+/* ── Pumping Plant save check ─────────────────────────────────────────── */
+.pp-check-intro { margin: 0 0 8px; font-size: 0.88rem; }
+.pp-check-list { margin: 0; padding-left: 18px; font-size: 0.85rem; line-height: 1.4; }
+.pp-check-list li { margin: 6px 0; }
+.reading-row.rr-flagged { flex-wrap: wrap; background: rgba(245,127,23,0.12); box-shadow: inset 3px 0 0 var(--yellow); }
+.reading-row.rr-flagged .rr-current { border-color: var(--yellow); }
+.rr-flag-msg { flex: 0 0 100%; order: 99; font-size: 0.76rem; color: var(--yellow); line-height: 1.35; padding-top: 2px; }
+
+/* ── Wells PM (A-45) ─────────────────────────────────────────────────────── */
+.wpm-wo {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px;
+  font-size: 0.85rem; margin-bottom: 10px; padding: 8px 10px;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.wpm-wo span { display: block; font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.wpm-when { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 10px; }
+.wpm-when input { width: 100%; min-width: 0; box-sizing: border-box; }
+.wpm-prev-notes {
+  max-height: 160px; overflow-y: auto; padding: 6px 10px;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius);
+  font-size: 0.85rem;
+}
+.wpm-prev-note-text { white-space: pre-wrap; }
+.wpm-prev-note + .wpm-prev-note { border-top: 1px solid var(--border); margin-top: 6px; padding-top: 6px; }
+.wpm-prev-note-meta { font-size: 0.72rem; color: var(--text-dim); }
+.wpm-proc-title { font-weight: 700; font-size: 0.9rem; margin: 12px 0 4px; }
+/* Procedure text stays readable once checked: dim, no strike-through. */
+.wpm-check input:checked + span { text-decoration: none; color: var(--text-dim); }
+.wpm-check span { font-size: 0.88rem; }
+.wpm-note { color: var(--text-dim); }
+.wpm-after { font-size: 0.82rem; margin: 6px 0 0 28px; }
+.wpm-sub { margin: 6px 0 0 28px; }
+.wpm-ref { margin: 6px 0 0 28px; font-size: 0.82rem; }
+.wpm-ref summary { cursor: pointer; color: var(--accent); min-height: 32px; display: flex; align-items: center; }
+.wpm-ref-table { border-collapse: collapse; margin-top: 4px; }
+.wpm-ref-table th, .wpm-ref-table td { padding: 2px 14px 2px 0; text-align: left; font-variant-numeric: tabular-nums; }
+.wpm-ref-table th { color: var(--text-dim); font-weight: 600; }
+.wpm-megger { margin: 8px 0 4px 28px; }
+.wpm-meg-title { font-size: 0.78rem; font-weight: 600; color: var(--text-dim); margin-bottom: 4px; }
+.wpm-meg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.wpm-meg-box label { font-size: 0.75rem; font-weight: 600; }
+.wpm-meg-box input { width: 100%; padding: 6px 8px; font-size: 0.9rem; }
+.wpm-meg-prev, .wpm-meg-corr { font-size: 0.7rem; color: var(--text-dim); line-height: 1.3; margin-top: 2px; }
+.wpm-meg-corr { color: var(--text); font-variant-numeric: tabular-nums; }
+.wpm-meg-warn { margin-top: 6px; font-size: 0.8rem; font-weight: 600; color: var(--red-light, #e57373); }
+@media (max-width: 380px) {
+  .wpm-sub, .wpm-megger, .wpm-ref, .wpm-after { margin-left: 14px; }
+}
+
+/* ── Dirt Work (map + list) ──────────────────────────────────────────────── */
+/* The map reuses the spray map's frame, tool bar, draw bar and sheets. */
+#dirt-map { position: absolute; inset: 0; background: #2b3330; }
+.dirt-actionbar { grid-template-columns: repeat(4, 1fr); }
+.dirt-draw-hint { margin: 0 0 6px; font-weight: 600; font-size: 0.88rem; color: var(--text); line-height: 1.3; }
+.dirt-key {
+  position: absolute; left: 8px; bottom: 76px; z-index: 900;
+  display: flex; gap: 12px; padding: 6px 12px; min-height: 34px; align-items: center;
+  font-size: 0.8rem; font-weight: 600; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
+}
+.dirt-key span { display: flex; align-items: center; gap: 6px; }
+.dirt-key i { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #fff; }
+.spray-wrap.drawing .dirt-key { display: none; }
+.dirt-photo-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.dirt-photo-btns .btn { min-height: 44px; flex: 1 1 130px; }
+.dirt-thumbs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.dirt-thumbs:empty { display: none; }
+.dirt-thumb {
+  position: relative; width: 76px; height: 76px; padding: 0; border-radius: var(--radius-sm);
+  overflow: hidden; border: 1px solid var(--border); background: var(--surface2); cursor: pointer;
+}
+.dirt-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dirt-thumb-rm {
+  position: absolute; top: 2px; right: 2px; width: 26px; height: 26px; border-radius: 50%;
+  border: 0; background: rgba(0,0,0,.65); color: #fff; font-size: 1rem; line-height: 1; cursor: pointer;
+}
+.dirt-detail-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin-bottom: 12px; font-size: 0.88rem;
+}
+.dirt-detail-grid span { display: block; font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.dirt-detail-grid .ctrl-select { margin-top: 2px; padding-top: 6px; padding-bottom: 6px; }
+.dirt-desc { font-size: 0.9rem; white-space: pre-wrap; line-height: 1.4; }
+.dirt-status.open { color: var(--red-light); font-weight: 700; }
+.dirt-status.done { color: #4caf50; font-weight: 700; }
+[data-theme="light"] .dirt-status.done { color: #2e7d32; }
+.dirt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.dirt-actions .btn { min-height: 44px; flex: 1 1 120px; }
+.dirt-actions.hidden { display: none; }
+.dirt-repair-box { margin-top: 10px; padding: 10px; border: 1px solid var(--border); border-top: 3px solid var(--green, #2e9e44); border-radius: var(--radius); }
+.dirt-history-list button { grid-template-columns: auto 1fr; align-items: start; }
+.dirt-h-dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 4px; border: 2px solid #fff; box-shadow: 0 0 0 1px var(--border); }
+.dirt-h-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dirt-h-title { font-size: 0.88rem; }
+.dirt-h-desc {
+  font-size: 0.82rem; color: var(--text-dim); line-height: 1.35;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.dirt-list-top { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.dirt-list-top .seg-group { flex: 1 1 240px; min-width: 0; }
+.status-dot.dirt-dot.open { background: #e53935; box-shadow: 0 0 6px #e5393566; }
+.status-dot.dirt-dot.done { background: #2e9e44; box-shadow: 0 0 6px #2e9e4466; }
+.status-badge.dirt-badge.open { background: transparent; color: var(--red-light); border: 1px solid var(--red-light); }
+.status-badge.dirt-badge.done { background: transparent; color: #4caf50; border: 1px solid #2e7d32; }
+.dirt-sev {
+  font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+  padding: 1px 6px; border-radius: 999px; margin-left: 6px; vertical-align: 1px;
+  border: 1px solid var(--border); color: var(--text-dim);
+}
+.dirt-sev.sev-high { color: var(--yellow); border-color: var(--yellow); }
+.dirt-sev.sev-urgent { color: #fff; background: #c62828; border-color: #c62828; }
+
+/* ── Slider switch (checkbox) — e.g. Summary → Hide flags ── */
+.ui-switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; min-height: 44px; user-select: none; }
+.ui-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.ui-switch-track { position: relative; width: 42px; height: 24px; border-radius: 12px; background: var(--border); transition: background .15s; flex-shrink: 0; }
+.ui-switch-thumb { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s; }
+.ui-switch input:checked + .ui-switch-track { background: var(--accent); }
+.ui-switch input:checked + .ui-switch-track .ui-switch-thumb { transform: translateX(18px); }
+.ui-switch input:focus-visible + .ui-switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ui-switch-label { font-size: 14px; font-weight: 600; }
+
+/* ── SCADA Dashboard → Alarms ───────────────────────────────────────────── */
+.scada-tabs { overflow-x: auto; scrollbar-width: none; }
+.scada-tabs::-webkit-scrollbar { display: none; }
+.scada-tab { flex: 1 1 auto; min-width: 0; padding: 8px 4px; font-size: 0.84rem; position: relative; white-space: nowrap; }
+.scada-tab-badge { margin-left: 3px !important; }
+.scada-tab-badge {
+  display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 5px; border-radius: 9px;
+  background: #e53935; color: #fff; font-size: 0.7rem; line-height: 18px; text-align: center; vertical-align: 1px;
+}
+.scada-al-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scada-al-hdr .btn { text-transform: none; letter-spacing: 0; }
+.scada-al-note { font-size: 0.8rem; color: var(--text-dim); margin: -2px 0 8px; }
+.scada-al-banner {
+  border: 1px solid #c77c00; background: rgba(199,124,0,0.12); color: var(--text);
+  border-radius: 8px; padding: 8px 10px; font-size: 0.82rem; margin-bottom: 8px;
+}
+.scada-al-item {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; margin-bottom: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+}
+.scada-al-item.active { border-color: #e53935; }
+.scada-al-item .scada-dot { margin-top: 4px; }
+.scada-al-main { flex: 1; min-width: 0; }
+.scada-al-title { font-weight: 700; font-size: 0.92rem; }
+.scada-al-msg { font-size: 0.84rem; margin-top: 2px; }
+.scada-al-meta { font-size: 0.75rem; color: var(--text-dim); margin-top: 3px; }
+.scada-al-txt-active { color: #ef5350; }
+.scada-al-txt-err { color: var(--red-light); }
+.scada-al-item .btn { flex-shrink: 0; align-self: center; }
+#scada-al-recent .scada-al-item { padding: 8px 10px; }
+.scada-al-sec-count { color: #ef5350; font-weight: 700; }
+.scada-al-tablewrap { overflow-x: auto; }
+.scada-al-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+.scada-al-table th { text-align: left; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); padding: 6px 4px; }
+.scada-al-table td { padding: 4px; border-top: 1px solid var(--border); vertical-align: middle; }
+.scada-al-pt { white-space: nowrap; }
+.scada-al-unit { color: var(--text-dim); font-size: 0.72rem; }
+.scada-al-live { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scada-al-live.scada-al-over { color: #ef5350; }
+.scada-al-in { width: 76px; min-width: 0; }
+.scada-al-na { color: var(--text-muted); padding-left: 8px; }
+.scada-al-foot { display: flex; flex-direction: column; gap: 8px; padding: 10px 4px 4px; }
+.scada-al-updated { font-size: 0.75rem; color: var(--text-dim); }
+
+/* Settings → SCADA Alarms */
+#settings-panel-scada-alarms .settings-card { margin-bottom: 12px; }
+.sca-label { display: block; font-size: 0.82rem; font-weight: 600; margin: 10px 0 4px; }
+.sca-hint { font-size: 0.78rem; color: var(--text-dim); margin: 4px 0 8px; }
+.sca-acct { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+.sca-acct-grid { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.sca-acct-btns { display: flex; gap: 8px; margin-top: 8px; }
+.sca-acct-btns .btn { flex: 1; }
+.sca-step { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); }
+.sca-step:first-child { border-top: none; }
+.sca-step-num {
+  width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff;
+  display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.82rem; flex-shrink: 0;
+}
+.sca-step-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.sca-step-wait { font-size: 0.8rem; color: var(--text-dim); display: flex; align-items: center; gap: 6px; }
+.sca-s-wait { width: 64px; }
+.sca-step-btns { display: flex; gap: 4px; flex-shrink: 0; }
+.sca-step-btns .btn { min-width: 36px; min-height: 36px; padding: 4px 8px; }
+#settings-panel-scada-alarms .btn-sm { min-height: 40px; }
+.sca-acct-grid .sca-label { margin: 0; font-size: 0.75rem; color: var(--text-dim); font-weight: 600; }
+.sca-acct-grid .sca-label .ctrl-input { margin-top: 3px; width: 100%; }
+/* SCADA Alarms → door intrusion armed hours */
+.scada-al-door { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+.scada-al-door-head { font-weight: 700; margin-bottom: 4px; }
+.scada-al-door .scada-al-note { margin: 0 0 8px; }
+.scada-al-door-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.scada-al-door-row label { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; }
+.scada-al-door-row .ctrl-input-sm { width: auto; min-width: 120px; }
+.scada-al-door-status { font-size: 0.85rem; color: var(--text-dim); margin-bottom: 8px; }
+.scada-al-door .btn-save { width: 100%; }
+.scada-al-door-note { font-size: 0.75rem; text-align: left !important; }

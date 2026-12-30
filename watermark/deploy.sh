@@ -18,6 +18,43 @@ UPLOADS_SHARE="/mnt/user/watermark-uploads"     # Unraid share for photo/PDF upl
 # ─────────────────────────────────────────────────────────────────────────────
 
 ENV_FILE="$APPDATA_DIR/.env"
+
+# ── GitHub access (the repository is private) ────────────────────────────────
+# Uses a read-only fine-grained GitHub token (this repository only, Contents:
+# Read-only), looked up in this order:
+#   1. the GITHUB_TOKEN environment variable
+#   2. <APPDATA_DIR>/.github-token
+#   3. .github-token in the folder above it — one file for every app,
+#      e.g. /mnt/user/appdata/.github-token
+# git gets it from a small helper (GIT_ASKPASS) only when GitHub asks for a
+# login, so it is never written to .git/config or shown on the command line.
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+for TOKEN_FILE in "$APPDATA_DIR/.github-token" "$(dirname "$APPDATA_DIR")/.github-token"; do
+    if [ -z "$GITHUB_TOKEN" ] && [ -r "$TOKEN_FILE" ]; then
+        GITHUB_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+    fi
+done
+export GIT_TERMINAL_PROMPT=0                    # fail instead of waiting for a password
+if [ -n "$GITHUB_TOKEN" ]; then
+    export GITHUB_TOKEN
+    mkdir -p "$APPDATA_DIR"
+    GIT_ASKPASS="$APPDATA_DIR/.git-askpass.sh"  # holds no secret; reads GITHUB_TOKEN
+    printf '#!/bin/sh\ncase "$1" in Username*) echo x-access-token ;; *) echo "$GITHUB_TOKEN" ;; esac\n' > "$GIT_ASKPASS"
+    chmod 700 "$GIT_ASKPASS"
+    export GIT_ASKPASS
+else
+    echo "  ! No GitHub token found (looked for $APPDATA_DIR/.github-token and"
+    echo "    $(dirname "$APPDATA_DIR")/.github-token). Downloading the code will"
+    echo "    fail while the repository is private."
+fi
+# curl with the token (for raw.githubusercontent.com); the header goes in on stdin
+gh_curl() {
+    if [ -n "$GITHUB_TOKEN" ]; then
+        printf 'header = "Authorization: token %s"\n' "$GITHUB_TOKEN" | curl -K - "$@"
+    else
+        curl "$@"
+    fi
+}
 SOURCE_DIR="$APPDATA_DIR/_source"
 
 echo ""
@@ -37,7 +74,7 @@ if [ ! -f "$ENV_FILE" ]; then
     echo "[1/5] No .env found — creating from template..."
 
     # Grab just the .env.example from the repo without cloning everything
-    curl -fsSL \
+    gh_curl -fsSL \
         "https://raw.githubusercontent.com/09r3/09r3.github.io/$BRANCH/watermark/.env.example" \
         -o "$ENV_FILE" 2>/dev/null \
     || {
