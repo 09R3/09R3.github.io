@@ -1,6 +1,6 @@
 {
   "name": "water-ops-viewer",
-  "version": "1.10.8",
+  "version": "1.10.9",
   "description": "PostgreSQL database viewer and report exporter",
   "main": "server.js",
   "scripts": {
