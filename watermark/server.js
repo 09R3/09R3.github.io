@@ -9903,14 +9903,33 @@ app.get('/api/scada/alarms', requireAuth, requireScadaAccess, async (req, res) =
     const doorSch = await scadaDoorSchedule();
     const { rows: active } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
       WHERE cleared_at IS NULL OR acknowledged_at IS NULL ORDER BY triggered_at DESC LIMIT 200`);
+    // Today's alarms (since midnight Pacific); a plant's full history is /history
     const { rows: recent } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
-      ORDER BY triggered_at DESC LIMIT 100`);
+      WHERE triggered_at >= (date_trunc('day', NOW() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles')
+      ORDER BY triggered_at DESC LIMIT 300`);
     res.json({ enabled: !!cfg.enabled, ready: !!cfg.token && (cfg.steps || []).length > 0,
       influx: !!getInfluxQuery(), delay_sec: SCADA_ALARM_DELAY_MS / 1000,
       comm_enabled: cfg.comm_enabled !== false, comm_min: Number(cfg.comm_min) || 15,
       door: { start: doorSch.start || '', end: doorSch.end || '', updated_by: doorSch.updated_by || null,
         updated_at: doorSch.updated_at || null, armed: scadaDoorArmed(doorSch) },
       plants, active, recent });
+  } catch (err) { handleErr(res, err); }
+});
+
+// Every alarm from one pumping plant (all its sides), newest first, in pages.
+// ?plant=N  &before=<history_id> for the next page  &limit (default 50, max 200)
+app.get('/api/scada/alarms/history', requireAuth, requireScadaAccess, async (req, res) => {
+  const plant = scadaAlarmPlants().find(p => String(p.num) === String(req.query.plant));
+  if (!plant) return res.status(400).json({ error: 'Unknown pumping plant' });
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+  const before = parseInt(req.query.before, 10);
+  const params = [plant.sides.map(s => s.site_id), limit + 1];
+  let where = 'site_id = ANY($1)';
+  if (Number.isInteger(before) && before > 0) { params.push(before); where += ' AND history_id < $3'; }
+  try {
+    const { rows } = await pool.query(`SELECT ${SCADA_HISTORY_COLS} FROM scada_history
+      WHERE ${where} ORDER BY history_id DESC LIMIT $2`, params);
+    res.json({ plant: plant.num, alarms: rows.slice(0, limit), more: rows.length > limit });
   } catch (err) { handleErr(res, err); }
 });
 

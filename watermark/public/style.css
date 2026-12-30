@@ -4804,3 +4804,6 @@ input.dwr-dtw-nm { color: var(--text-dim); font-style: italic; }
 .scada-al-door-status { font-size: 0.85rem; color: var(--text-dim); margin-bottom: 8px; }
 .scada-al-door .btn-save { width: 100%; }
 .scada-al-door-note { font-size: 0.75rem; text-align: left !important; }
+/* SCADA Alarms → history by plant */
+.scada-al-ptabs { margin-bottom: 10px; }
+.scada-al-more { width: 100%; margin-top: 4px; min-height: 44px; }

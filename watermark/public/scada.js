@@ -2289,12 +2289,20 @@ function renderScadaAlarms() {
         <span id="scada-al-commnote"></span></p>
       <div id="scada-al-door" class="scada-al-door"></div>
       <div id="scada-al-plants"><div class="placeholder-msg">Loading…</div></div>
-      <div class="scada-section-hdr">Recent alarms</div>
+      <div class="scada-section-hdr">Today's alarms</div>
       <div id="scada-al-recent"><div class="placeholder-msg">Loading…</div></div>
+      <div class="scada-section-hdr">Alarm history by plant</div>
+      <div class="scada-tabs scada-al-ptabs" id="scada-al-ptabs"></div>
+      <div id="scada-al-hist"></div>
     </div>`;
+  _scadaAlarmHist = null;
   wireScadaTabs();
   updateScadaAlarmBadge();
   el('scada-al-ackall').addEventListener('click', () => scadaAckAlarm('all'));
+  el('scada-al-ptabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-al-ptab]');
+    if (b) openScadaAlarmHistory(Number(b.dataset.alPtab));
+  });
   el('scada-al-body').addEventListener('click', e => {
     const b = e.target.closest('[data-al-ack]');
     if (b) scadaAckAlarm(b.dataset.alAck, b);
@@ -2463,7 +2471,10 @@ function patchScadaAlarmLists() {
     ? d.active.map(a => scadaAlarmItemHtml(a, true)).join('') : '<div class="placeholder-msg">No active alarms found.</div>';
   el('scada-al-ackall').classList.toggle('hidden', scadaAlarmUnacked() < 2);
   el('scada-al-recent').innerHTML = d.recent.length
-    ? d.recent.map(a => scadaAlarmItemHtml(a, false)).join('') : '<div class="placeholder-msg">No alarms found.</div>';
+    ? d.recent.map(a => scadaAlarmItemHtml(a, false)).join('') : '<div class="placeholder-msg">No alarms found today.</div>';
+  drawScadaAlarmPlantTabs();
+  // Keep an open plant's history current while only its first page is shown
+  if (_scadaAlarmHist && !_scadaAlarmHist.loading && _scadaAlarmHist.pages === 1) loadScadaAlarmHistory(false, true);
   patchScadaDoorStatus();
   for (const plant of d.plants) for (const s of plant.sides) {
     const cell = el('scada-al-plants').querySelector(`tr[data-al-door="${s.site_id}"] [data-al-door-live]`);
@@ -2505,6 +2516,53 @@ async function saveScadaAlarmPlant(section, btn) {
   } catch (err) {
     errEl.textContent = err.message; errEl.classList.remove('hidden');
   } finally { done(); }
+}
+
+// ── Alarm history by plant: tabs 1–7; tapping one lists every alarm from that
+// plant (newest first, 50 at a time); tapping it again hides the list.
+let _scadaAlarmHist = null;   // { plant, alarms, more, pages, loading }
+function drawScadaAlarmPlantTabs() {
+  const box = el('scada-al-ptabs');
+  if (!box || !_scadaAlarmData) return;
+  const cur = _scadaAlarmHist?.plant;
+  const html = _scadaAlarmData.plants.map(p =>
+    `<button type="button" class="scada-tab${p.num === cur ? ' active' : ''}" data-al-ptab="${p.num}" aria-pressed="${p.num === cur}">PP ${p.num}</button>`).join('');
+  if (box.innerHTML !== html) box.innerHTML = html;
+}
+function openScadaAlarmHistory(num) {
+  if (_scadaAlarmHist?.plant === num) { _scadaAlarmHist = null; el('scada-al-hist').innerHTML = ''; drawScadaAlarmPlantTabs(); return; }
+  _scadaAlarmHist = { plant: num, alarms: [], more: false, pages: 0, loading: false };
+  drawScadaAlarmPlantTabs();
+  el('scada-al-hist').innerHTML = '<div class="placeholder-msg">Loading…</div>';
+  loadScadaAlarmHistory(false);
+}
+// more: fetch the next page; refresh: quietly reload the first page
+async function loadScadaAlarmHistory(more, refresh = false) {
+  const h = _scadaAlarmHist;
+  if (!h || h.loading) return;
+  h.loading = true;
+  const btn = el('scada-al-hist-more');
+  if (btn && more) btn.disabled = true;
+  try {
+    const before = more && h.alarms.length ? `&before=${h.alarms[h.alarms.length - 1].history_id}` : '';
+    const r = await api('GET', `/api/scada/alarms/history?plant=${h.plant}${before}`);
+    if (_scadaAlarmHist !== h) return;                 // switched plant meanwhile
+    h.alarms = more ? h.alarms.concat(r.alarms) : r.alarms;
+    h.more = r.more; h.pages = more ? h.pages + 1 : 1;
+    drawScadaAlarmHistory();
+  } catch {
+    if (_scadaAlarmHist === h && !refresh) el('scada-al-hist').innerHTML = '<div class="placeholder-msg">Failed to load.</div>';
+  } finally { h.loading = false; }
+}
+function drawScadaAlarmHistory() {
+  const h = _scadaAlarmHist, box = el('scada-al-hist');
+  if (!h || !box) return;
+  const name = _scadaAlarmData?.plants.find(p => p.num === h.plant)?.name || `Pumping Plant ${h.plant}`;
+  box.innerHTML = !h.alarms.length
+    ? `<div class="placeholder-msg">No alarms found for ${escHtml(name)}.</div>`
+    : h.alarms.map(a => scadaAlarmItemHtml(a, false)).join('')
+      + (h.more ? '<button type="button" class="btn scada-al-more" id="scada-al-hist-more">Load more</button>' : '');
+  el('scada-al-hist-more')?.addEventListener('click', () => loadScadaAlarmHistory(true));
 }
 
 async function scadaAckAlarm(id, btn) {

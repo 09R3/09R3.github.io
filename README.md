@@ -210,9 +210,13 @@ SCADA Alarms) send Pushover messages when a plant needs attention:
   Send Test), the call order (reorder with the arrows; each step after the
   first has its own wait in minutes, which stays with its position), and the
   lost communication switch and minutes.
-- The tab lists open / unacknowledged alarms (Acknowledge, Acknowledge All) and
-  the last 100 alarms with who was messaged, any Pushover error, and who
-  acknowledged. The Alarms tab shows a red count of unacknowledged alarms.
+- The tab lists open / unacknowledged alarms (Acknowledge, Acknowledge All),
+  then **Today's alarms** (since midnight Pacific) with who was messaged, any
+  Pushover error, and who acknowledged. Below that, **Alarm history by plant**:
+  PP 1–7 tabs; tapping one lists every alarm from that plant (both sides),
+  newest first, 50 at a time with Load more
+  (`GET /api/scada/alarms/history?plant=N&before=<history_id>`); tapping it
+  again hides it. The Alarms tab shows a red count of unacknowledged alarms.
 - Stored in `scada_alarms` (set points) and `scada_history` (one row per alarm:
   times, value, set point, acknowledgement, and a `notifications` log);
   settings in `app_settings` `scada_alarm_settings` / `scada_pushover_token`.
